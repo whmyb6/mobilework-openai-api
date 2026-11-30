@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,6 +45,8 @@ import server as srv  # noqa: E402
 class LogEvent:
     level: str
     text: str
+    #: 结构化详情（HTTP 请求类日志由 server.py 采集，普通日志为 None）
+    detail: dict[str, Any] | None = None
 
 
 LOG_COLORS = {
@@ -64,8 +67,9 @@ class Bus:
     def __init__(self) -> None:
         self._q: queue.Queue[LogEvent] = queue.Queue(maxsize=self.MAX_QUEUE)
 
-    def push(self, level: str, text: str) -> None:
-        ev = LogEvent(level, text)
+    def push(self, level: str, text: str,
+             detail: dict[str, Any] | None = None) -> None:
+        ev = LogEvent(level, text, detail)
         try:
             self._q.put_nowait(ev)
         except queue.Full:
@@ -112,6 +116,15 @@ class ServerGui:
         self._request_count = 0
         self._error_count = 0
         self._logfh = None
+        #: 与日志面板显示行一一对应的记录（结构化详情，供双击查看）
+        self._log_records: deque[dict[str, Any]] = deque()
+        #: 唯一的「日志详细信息」窗口：复用，避免每次双击都新建窗口
+        self._detail_win = None
+        self._detail_box = None
+        self._detail_current: dict[str, Any] | None = None
+        self._detail_seq = 0
+        #: 所有弹出窗口（版本信息、日志详情），关闭窗口时统一清理
+        self._top_windows: set = set()
 
         if getattr(args, "logfile", None):
             try:
@@ -132,16 +145,17 @@ class ServerGui:
     # 日志接入
     # ------------------------------------------------------------------
 
-    def _sink(self, level: str, text: str) -> None:
-        """server.log() 的接收器：按内容分级后投入队列。"""
+    def _sink(self, level: str, text: str,
+              detail: dict[str, Any] | None = None) -> None:
+        """server.log() 的接收器：分级后连同结构化详情一起投入队列。"""
         lvl = level
-        if "(404" in text or " 4" in text[:40] or " 5" in text[:40]:
-            pass
         if " 5" in text or "错误" in text or "Traceback" in text or "Error" in text:
             lvl = "error"
         elif "GET " in text or "POST " in text:
             lvl = "request"
-        self.bus.push(lvl, text)
+        if isinstance(detail, dict) and detail.get("log_level") == "error":
+            lvl = "error"
+        self.bus.push(lvl, text, detail)
 
     # ------------------------------------------------------------------
     # 界面
@@ -197,13 +211,31 @@ class ServerGui:
         ttk.Button(bar, text="⬤ 健康检查", command=self.on_health).pack(side="left", padx=6)
         ttk.Button(bar, text="⟳ 刷新模型", command=self.on_refresh_models).pack(side="left", padx=6)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(bar, text="⧉ 复制对话补全地址",
+                   command=lambda: self._copy_address("chat")).pack(side="left", padx=4)
         ttk.Button(bar, text="清空日志", command=self.on_clear_log).pack(side="left", padx=4)
         ttk.Button(bar, text="保存日志", command=self.on_save_log).pack(side="left", padx=6)
 
-        # 地址提示
+        # 地址提示：左键直接复制对话补全地址，右键弹出菜单复制其它地址
         self.addr_var = tk.StringVar(value="")
-        tk.Label(self.root, textvariable=self.addr_var, bg="#1e1e24", fg="#7aa2f7",
-                 font=("Consolas", 9), anchor="w").pack(fill="x", padx=14)
+        addr_lbl = tk.Label(self.root, textvariable=self.addr_var, bg="#1e1e24",
+                            fg="#7aa2f7", font=("Consolas", 9), anchor="w",
+                            cursor="hand2")
+        addr_lbl.pack(fill="x", padx=14)
+        addr_lbl.bind("<Button-1>", lambda e: self._copy_address("chat"))
+        addr_lbl.bind("<Button-3>", self._on_addr_right_click)
+        self.addr_menu = tk.Menu(self.root, tearoff=0, bg="#252530", fg="#e6e6e6",
+                                 activebackground="#3a3a46", activeforeground="#ffffff")
+        for label, key in (
+            ("复制对话补全地址 (/v1/chat/completions)", "chat"),
+            ("复制模型清单地址 (/v1/models)", "models"),
+            ("复制模型总览地址 (/v1/models/catalog)", "catalog"),
+            ("复制健康检查地址 (/health)", "health"),
+            ("复制版本信息地址 (/version)", "version"),
+            ("复制 base_url", "base"),
+        ):
+            self.addr_menu.add_command(
+                label=label, command=lambda k=key: self._copy_address(k))
 
         # 标签页
         self.nb = ttk.Notebook(self.root)
@@ -245,7 +277,7 @@ class ServerGui:
         top.geometry("580x420")
         top.minsize(460, 300)
         top.configure(bg="#1e1e24")
-        getattr(self, "_top_windows", set()).add(top)
+        self._top_windows.add(top)
         top.protocol("WM_DELETE_WINDOW", lambda: self._close_top(top))
 
         from tkinter import scrolledtext
@@ -469,50 +501,348 @@ class ServerGui:
     # ------------------------------------------------------------------
 
     def _on_log_double_click(self, event) -> None:
-        """双击日志正文：弹出窗口显示该条日志的完整信息。"""
+        """双击日志行：在唯一详情窗口中切换显示该行的完整结构化信息。"""
         try:
             index = self.log.index(f"@{event.x},{event.y}")
         except self.tk.TclError:
             return
-        # 获取所在行的完整文本（含时间戳前缀）
-        line_num = index.split(".")[0]
-        line_start = f"{line_num}.0"
-        line_end = f"{line_num}.end"
+        line_num = int(index.split(".")[0])
         try:
-            full_text = self.log.get(line_start, line_end).rstrip("\n")
-        except self.tk.TclError:
-            return
-        if not full_text.strip():
-            return
-        self._show_log_detail(full_text)
+            record = self._log_records[line_num - 1]
+        except IndexError:
+            # 兜底：记录被裁剪/清空时，退化为显示该行纯文本
+            try:
+                text = self.log.get(f"{line_num}.0", f"{line_num}.end").rstrip("\n")
+            except self.tk.TclError:
+                return
+            if not text.strip():
+                return
+            record = {"seq": "?", "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                      "level": "server", "raw_text": text, "line": text,
+                      "detail": None}
+        self._show_log_detail(record)
 
-    def _show_log_detail(self, text: str) -> None:
+    # -- 地址与复制 --------------------------------------------------------
+
+    def _on_addr_right_click(self, event) -> None:
+        """主界面地址栏右键：选择要复制的 HTTP 地址。"""
+        try:
+            self.addr_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.addr_menu.grab_release()
+
+    def _addresses(self) -> dict[str, str]:
+        """当前服务的全部可调用地址（随绑定地址/端口动态变化）。"""
+        host = getattr(srv.SETTINGS, "host", "127.0.0.1")
+        port = getattr(srv.SETTINGS, "port", 8788)
+        base = f"http://{host}:{port}"
+        return {
+            "base": base,
+            "chat": f"{base}/v1/chat/completions",
+            "models": f"{base}/v1/models",
+            "catalog": f"{base}/v1/models/catalog",
+            "health": f"{base}/health",
+            "version": f"{base}/version",
+        }
+
+    def _copy_value(self, text: str, report: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.bus.push("ok", report)
+
+    def _copy_address(self, key: str) -> None:
+        labels = {"base": "base_url", "chat": "对话补全地址", "models": "模型清单地址",
+                  "catalog": "模型总览地址", "health": "健康检查地址",
+                  "version": "版本信息地址"}
+        url = self._addresses().get(key, "")
+        self._copy_value(url, f"已复制{labels.get(key, key)}：{url}")
+
+    def _curl_command(self) -> str:
+        payload = json.dumps(
+            {"model": "auto", "messages": [{"role": "user", "content": "你好"}]},
+            ensure_ascii=False)
+        return (f"curl -X POST {self._addresses()['chat']} "
+                f"-H 'Content-Type: application/json' -d '{payload}'")
+
+    # -- 详情文本生成 ------------------------------------------------------
+
+    @staticmethod
+    def _fmt_value(value: Any) -> str:
+        if value is None or value == "":
+            return "（无）"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, indent=2)
+        return str(value)
+
+    def _format_detail(self, record: dict[str, Any]) -> list[tuple[str, str]]:
+        """把一条记录展开成分区文本片段 [(text, tag), ...]。
+
+        请求类日志会展示：概览 / 请求头 / 请求体 / 响应 / 错误 / 服务地址；
+        普通运行日志也会展示原文、级别、时间与当前服务环境，不再只有一行字。
+        """
+        parts: list[tuple[str, str]] = []
+
+        def sec(title: str) -> None:
+            parts.append((f"\n━━━ {title} ━━━\n", "sec"))
+
+        def kv(key: str, value: Any, tag: str = "v") -> None:
+            parts.append((f"  {key:<18}: ", "k"))
+            parts.append((self._fmt_value(value) + "\n", tag))
+
+        def block(text: str, tag: str = "raw") -> None:
+            parts.append((text.rstrip() + "\n", tag))
+
+        raw_detail = record.get("detail")
+        ctx = raw_detail if isinstance(raw_detail, dict) else {}
+        addrs = self._addresses()
+        is_http = ctx.get("kind") == "http_request"
+
+        parts.append(("日志详细信息\n", "sec"))
+        kv("日志编号", f"#{record.get('seq')}")
+        kv("记录时间", record.get("ts"))
+        kv("级别", record.get("level"))
+        kv("类型", "HTTP 请求" if is_http else "服务端运行日志")
+
+        sec("① 日志原文（完整，未截断）")
+        block(record.get("raw_text") or record.get("line") or "", "raw")
+        kv("面板显示行", record.get("line"), "dim")
+
+        if is_http:
+            sec("② 请求概览")
+            kv("开始时间", ctx.get("start_iso"))
+            kv("结束时间", ctx.get("end_iso"))
+            kv("耗时", f"{ctx.get('duration_ms')} ms")
+            status = ctx.get("status")
+            if status:
+                ok = 200 <= status < 300
+                kv("HTTP 状态", f"{status} {'成功' if ok else '非 2xx'}",
+                   "ok" if ok else "err")
+            else:
+                kv("HTTP 状态", "（未记录，可能客户端提前断开）", "dim")
+            kv("方法", ctx.get("method"))
+            kv("请求路径", ctx.get("path"))
+            kv("查询串", ctx.get("query") or "（无）")
+            kv("完整 URL", ctx.get("full_url") or addrs["chat"])
+            kv("客户端", ctx.get("client"))
+            kv("请求体字节", ctx.get("request_bytes"))
+            kv("流式响应", bool(ctx.get("stream")))
+            req_model = (ctx.get("request") or {}).get("model") or "（未提供）"
+            kv("请求模型", req_model)
+            kv("模型标注", ctx.get("model_label") or "（无）")
+            kv("服务版本", ctx.get("service"))
+            kv("绑定地址", ctx.get("bind"))
+
+            sec("③ 请求头（Authorization / API Key / Cookie 已脱敏）")
+            headers = ctx.get("headers") or {}
+            if isinstance(headers, dict) and headers:
+                for k, v in headers.items():
+                    kv(k, v, "dim" if "脱敏" in str(v) else "v")
+            else:
+                parts.append(("  （本次请求未采集到请求头）\n", "dim"))
+
+            sec("④ 请求体")
+            req = ctx.get("request") or {}
+            if isinstance(req, dict) and req:
+                for key in ("model", "stream", "temperature", "top_p", "max_tokens",
+                            "message_count", "tools_count", "bytes"):
+                    if key in req:
+                        kv(key, req[key])
+                msgs = req.get("messages")
+                if isinstance(msgs, list) and msgs:
+                    parts.append(("  消息内容：\n", "k"))
+                    for m in msgs:
+                        parts.append((f"    [{m.get('index')}] {m.get('role')}: ", "k"))
+                        parts.append((f"{m.get('content')}\n", "raw"))
+                if req.get("messages_omitted"):
+                    parts.append((f"    … 其余 {req['messages_omitted']} 条消息已省略\n", "dim"))
+                if req.get("tools"):
+                    kv("工具函数", req["tools"])
+                if req.get("prompt"):
+                    kv("prompt", req["prompt"])
+                if req.get("parse_error"):
+                    kv("JSON 解析错误", req["parse_error"], "err")
+                if req.get("note"):
+                    kv("说明", req["note"])
+                parts.append(("  原始请求体 JSON：\n", "k"))
+                block(req.get("raw_json") or "（无）")
+            else:
+                parts.append(("  （本次请求无请求体，或为 GET 请求）\n", "dim"))
+
+            sec("⑤ 响应")
+            resp = ctx.get("response") or {}
+            if isinstance(resp, dict) and resp:
+                for key in ("bytes", "chunks", "object", "id", "model", "created",
+                            "finish_reason", "data_count", "upstream_port", "upstream_ok"):
+                    if key in resp:
+                        kv(key, resp[key])
+                if resp.get("usage"):
+                    kv("usage", resp["usage"])
+                for label, key in (("回复内容", "content"), ("回复文本", "text"),
+                                   ("思维链", "reasoning_content")):
+                    if resp.get(key):
+                        parts.append((f"  {label}：\n", "k"))
+                        block(str(resp[key]), "raw")
+                if resp.get("models_preview"):
+                    kv("模型 ID 预览", resp["models_preview"])
+                if resp.get("tool_calls"):
+                    kv("tool_calls", resp["tool_calls"])
+                if resp.get("error"):
+                    kv("错误对象", resp["error"], "err")
+                if resp.get("note"):
+                    kv("说明", resp["note"])
+                if resp.get("raw_json"):
+                    parts.append(("  原始响应 JSON：\n", "k"))
+                    block(resp["raw_json"])
+            else:
+                parts.append(("  （未采集到响应体，如客户端提前断开）\n", "dim"))
+
+            sec("⑥ 错误详情")
+            err = ctx.get("error")
+            if isinstance(err, dict) and err:
+                kv("异常类型", err.get("type"), "err")
+                kv("异常消息", err.get("message"), "err")
+                kv("HTTP 状态", err.get("http_status"), "err")
+                kv("错误码", err.get("code"), "err")
+                if err.get("traceback"):
+                    parts.append(("  调用堆栈：\n", "k"))
+                    block(err["traceback"], "err")
+            else:
+                parts.append(("  本次请求未发生异常。\n", "ok"))
+        else:
+            sec("② 说明")
+            parts.append(("  本条为服务端运行日志（启动横幅 / 界面操作 / 模型加载 /\n"
+                          "  健康检查等），不含 HTTP 请求上下文。\n"
+                          "  下方仍展示当前服务环境与全部可调用地址。\n", "dim"))
+
+        sec("⑦ 服务与地址（下方按钮可一键复制）")
+        for key, label in (("base", "base_url"), ("chat", "对话补全"),
+                           ("models", "模型清单"), ("catalog", "模型总览"),
+                           ("health", "健康检查"), ("version", "版本信息")):
+            kv(label, addrs[key])
+        kv("上游端口文件", ctx.get("upstream_port_file") or "（未提供）")
+        kv("鉴权", "已启用" if ctx.get("auth_enabled") else "未启用（默认只绑回环地址）")
+        kv("CORS", ctx.get("cors_allow_origin") or "（关闭）")
+        kv("服务状态", "运行中" if self.running else "未运行")
+        kv("累计请求", self._request_count)
+        kv("累计错误", self._error_count)
+        kv("面板行数上限", f"{self.MAX_LOG_LINES} 行，超出自动删除最旧行")
+
+        sec("⑧ 操作提示")
+        parts.append(("  双击任意其它日志行，本窗口内容会直接切换（始终只保留一个详情窗口）。\n"
+                      "  敏感请求头已自动脱敏；长文本按上限截断，原始长度已标注。\n", "dim"))
+        return parts
+
+    # -- 唯一详情窗口 ------------------------------------------------------
+
+    def _build_detail_window(self):
         tk = self.tk
         top = tk.Toplevel(self.root)
-        top.title("日志详细信息")
-        top.geometry("760x360")
-        top.minsize(560, 240)
+        top.geometry("960x680")
+        top.minsize(720, 440)
         top.configure(bg="#1e1e24")
-        self._top_windows = getattr(self, "_top_windows", set())
+        self._detail_win = top
         self._top_windows.add(top)
-        top.protocol("WM_DELETE_WINDOW", lambda: self._close_top(top))
+
+        tk.Label(top, text="日志详细信息（双击任意日志行可在本窗口切换）",
+                 bg="#1e1e24", fg="#e6e6e6", anchor="w",
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(
+                     fill="x", padx=14, pady=(12, 2))
+        self._detail_subtitle = tk.Label(top, text="", bg="#1e1e24", fg="#8b98a9",
+                                         anchor="w", font=("Consolas", 9))
+        self._detail_subtitle.pack(fill="x", padx=14, pady=(0, 8))
 
         from tkinter import scrolledtext
-        head = tk.Label(top, text="双击来源行（完整内容）：", bg="#1e1e24",
-                        fg="#8b98a9", font=("Microsoft YaHei UI", 10), anchor="w")
-        head.pack(fill="x", padx=12, pady=(10, 4))
         box = scrolledtext.ScrolledText(
             top, wrap="word", bg="#14141a", fg="#e6e6e6",
-            insertbackground="#d4d4d4", font=("Consolas", 11), relief="flat")
-        box.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        box.insert("1.0", text)
+            insertbackground="#d4d4d4", font=("Consolas", 10), relief="flat")
+        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        for tag, color in (("sec", "#9fd3ff"), ("k", "#8b98a9"),
+                           ("v", "#e6e6e6"), ("dim", "#6b7684"),
+                           ("raw", "#c9a4ff"), ("err", "#f26b5e"),
+                           ("ok", "#4ec9a0")):
+            box.tag_config(tag, foreground=color)
         box.configure(state="disabled")
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        btn = tk.Button(top, text="复制内容", bg="#252530", fg="#9fd3ff",
-                        relief="flat", activebackground="#30303a",
-                        font=("Microsoft YaHei UI", 9),
-                        command=lambda: self._copy_text(text))
-        btn.pack(anchor="e", padx=12, pady=(0, 10))
+        self._detail_box = box
+
+        bar = tk.Frame(top, bg="#1e1e24")
+        bar.pack(fill="x", padx=14, pady=(0, 12))
+
+        def mkbtn(text: str, cmd) -> None:
+            tk.Button(bar, text=text, bg="#252530", fg="#9fd3ff", relief="flat",
+                      activebackground="#30303a", font=("Microsoft YaHei UI", 9),
+                      command=cmd).pack(side="left", padx=(0, 6))
+
+        mkbtn("复制全部详情", self._copy_current_detail)
+        mkbtn("复制日志原文", self._copy_current_raw)
+        mkbtn("复制对话补全地址", lambda: self._copy_address("chat"))
+        mkbtn("复制 curl 命令", self._copy_current_curl)
+        tk.Button(bar, text="关闭", bg="#252530", fg="#e6e6e6", relief="flat",
+                  activebackground="#30303a", font=("Microsoft YaHei UI", 9),
+                  command=self._close_detail).pack(side="right")
+        top.protocol("WM_DELETE_WINDOW", self._close_detail)
+        return top
+
+    def _show_log_detail(self, record: dict[str, Any]) -> None:
+        """复用同一个 Toplevel 窗口；已存在时只刷新内容并置顶，绝不新建第二个。"""
+        tk = self.tk
+        self._detail_current = record
+        win = self._detail_win
+        alive = False
+        if win is not None:
+            try:
+                alive = bool(win.winfo_exists())
+            except tk.TclError:
+                alive = False
+        if not alive:
+            win = self._build_detail_window()
+
+        box = self._detail_box
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        for text, tag in self._format_detail(record):
+            box.insert("end", text, tag)
+        box.configure(state="disabled")
+        box.yview("1.0")
+        win.title(f"日志详细信息  #{record.get('seq', '?')}  {record.get('ts', '')}")
+        try:
+            self._detail_subtitle.configure(
+                text=f"{record.get('ts', '')}   [{record.get('level', '')}]   "
+                     f"{'HTTP 请求详情' if isinstance(record.get('detail'), dict) else '运行日志'}")
+            win.lift()
+            win.focus_force()
+        except tk.TclError:
+            pass
+
+    def _close_detail(self) -> None:
+        win = self._detail_win
+        if win is not None:
+            try:
+                win.destroy()
+            except self.tk.TclError:
+                pass
+            self._top_windows.discard(win)
+        self._detail_win = None
+        self._detail_box = None
+        self._detail_current = None
+
+    def _copy_current_detail(self) -> None:
+        rec = self._detail_current
+        if not rec:
+            return
+        text = "".join(seg for seg, _ in self._format_detail(rec))
+        self._copy_value(text, f"已复制日志 #{rec.get('seq')} 的全部详情。")
+
+    def _copy_current_raw(self) -> None:
+        rec = self._detail_current
+        if not rec:
+            return
+        self._copy_value(rec.get("raw_text") or rec.get("line") or "",
+                         f"已复制日志 #{rec.get('seq')} 的原文。")
+
+    def _copy_current_curl(self) -> None:
+        self._copy_value(self._curl_command(), "已复制对话补全 curl 命令。")
 
     def _close_top(self, top) -> None:
         try:
@@ -544,9 +874,12 @@ class ServerGui:
     def _append_log(self, ev: LogEvent) -> None:
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         prefix = f"{ts} "
+        # 一条事件严格对应面板一行：把正文内换行转义（错误堆栈等），
+        # 原始多行文本仍保存在记录里，双击详情窗口会完整展示。
+        display_text = ev.text.replace("\r", "").replace("\n", "\\n")
         if self._logfh:
             try:
-                self._logfh.write(prefix + ev.text + "\n")
+                self._logfh.write(prefix + display_text + "\n")
             except OSError:
                 pass
         # 统计
@@ -554,11 +887,20 @@ class ServerGui:
             self._request_count += 1
         elif ev.level == "error":
             self._error_count += 1
+        tag = ev.level if ev.level in LOG_COLORS else "server"
+        self._detail_seq += 1
+        self._log_records.append({
+            "seq": self._detail_seq,
+            "ts": ts,
+            "level": tag,
+            "raw_text": ev.text,
+            "line": prefix + display_text,
+            "detail": ev.detail,
+        })
         self.log.configure(state="normal")
         self.log.insert("end", prefix, "TS")
-        tag = ev.level if ev.level in LOG_COLORS else "server"
-        # 行内容关联到"完整详情"tag：双击可查看（index 记录行首，end 是文字范围）
-        self.log.insert("end", ev.text + "\n", (tag, "DETAIL"))
+        # 行内容绑定 DETAIL tag：双击可查看该行的结构化完整信息
+        self.log.insert("end", display_text + "\n", (tag, "DETAIL"))
         self._trim_log_lines()
         self.log.configure(state="disabled")
         self.log.see("end")
@@ -567,12 +909,15 @@ class ServerGui:
             self._update_counts()
 
     def _trim_log_lines(self) -> None:
-        """行数超过 MAX_LOG_LINES 时，从头删除最旧的行。"""
+        """行数超过 MAX_LOG_LINES 时，从头删除最旧的行，并同步裁剪详情记录。"""
         line_count = int(self.log.index("end-1c").split(".")[0])
         if line_count <= self.MAX_LOG_LINES:
             return
-        delete_to = f"{line_count - self.MAX_LOG_LINES + 1}.0"
-        self.log.delete("1.0", delete_to)
+        drop = line_count - self.MAX_LOG_LINES
+        self.log.delete("1.0", f"{drop + 1}.0")
+        for _ in range(drop):
+            if self._log_records:
+                self._log_records.popleft()
 
     def _update_counts(self) -> None:
         self.count_var.set(f"请求 {self._request_count} · "
@@ -602,7 +947,8 @@ class ServerGui:
         self.root.after(0, lambda: self.addr_var.set(
             f"对话补全 http://{host}:{port}/v1/chat/completions    "
             f"模型清单 http://{host}:{port}/v1/models    "
-            f"模型总览 http://{host}:{port}/v1/models/catalog"))
+            f"模型总览 http://{host}:{port}/v1/models/catalog    "
+            f"〔左键复制对话补全地址 · 右键复制其它地址〕"))
         self.running = True
         self.server_thread = threading.Thread(target=self._serve_loop, daemon=True)
         self.server_thread.start()
@@ -745,8 +1091,10 @@ class ServerGui:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
+        self._log_records.clear()
         self._log_count = 0
         self._update_counts()
+        self.bus.push("ui", "日志面板已清空（详情记录同步清空）。")
 
     def on_save_log(self) -> None:
         from tkinter import filedialog

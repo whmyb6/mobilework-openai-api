@@ -47,6 +47,8 @@ SETTINGS = Settings()
 
 #: 日志回调（GUI 可注入以接管日志输出；None 时写 stderr）
 LOG_SINK: Any = None
+#: 注入的 sink 是否支持第三个 detail 参数（旧版 sink 只有 2 个参数）
+_SINK_TAKES_DETAIL: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -55,20 +57,172 @@ LOG_SINK: Any = None
 
 
 def set_log_sink(sink: Any) -> None:
-    """注入日志接收器。sink(level, text) 会被逐行调用。"""
-    global LOG_SINK  # noqa: PLW0603
+    """注入日志接收器。
+
+    兼容两种签名：
+        sink(level, text)            —— 旧版（只显示文本）
+        sink(level, text, detail)   —— 新版，detail 为结构化上下文字典或 None
+    """
+    global LOG_SINK, _SINK_TAKES_DETAIL  # noqa: PLW0603
     LOG_SINK = sink
+    _SINK_TAKES_DETAIL = False
+    if sink is not None:
+        try:
+            import inspect
+            _SINK_TAKES_DETAIL = len(inspect.signature(sink).parameters) >= 3
+        except (TypeError, ValueError):
+            _SINK_TAKES_DETAIL = False
 
 
-def log(message: str) -> None:
+def log(message: str, *, detail: dict[str, Any] | None = None,
+        level: str = "server") -> None:
+    """输出一行日志。
+
+    detail 是可选择的结构化上下文（请求头、请求体、响应、错误、耗时等），
+    仅供 GUI 双击「日志详情」使用；命令行模式仍只输出一行文本，格式不变。
+    """
     if LOG_SINK is not None:
         try:
-            LOG_SINK("server", message)
+            if _SINK_TAKES_DETAIL:
+                LOG_SINK(level, message, detail)
+            else:
+                LOG_SINK(level, message)
             return
         except Exception:  # noqa: BLE001
             pass
     sys.stderr.write(f"[{SERVER_NAME}] {message}\n")
     sys.stderr.flush()
+
+
+# ---------------------------------------------------------------------------
+# 结构化日志辅助：把 HTTP 请求/响应整理成可阅读的字段
+# ---------------------------------------------------------------------------
+
+
+def _clip(value: str, limit: int = 400) -> str:
+    """截断过长文本，并标注原始长度（避免详情窗口被单条内容撑爆）。"""
+    value = value.replace("\r", "")
+    if len(value) <= limit:
+        return value
+    return value[:limit] + f" …（已截断，共 {len(value)} 字符）"
+
+
+def _stringify(value: Any) -> str:
+    """OpenAI 的 content 可能是 str / list（多模态）/ dict，统一转可读文本。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("content") or item))
+            else:
+                parts.append(str(item))
+        return " ".join(parts)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _safe_headers(headers: dict[str, str]) -> dict[str, str]:
+    """请求头脱敏：Authorization / API Key / Cookie 一律打码。"""
+    masked = {"authorization", "x-api-key", "cookie", "set-cookie",
+              "proxy-authorization"}
+    return {k: ("***（已脱敏）" if k.lower() in masked else v)
+            for k, v in headers.items()}
+
+
+def _summarize_request(body: Any, raw: bytes = b"") -> dict[str, Any]:
+    """从请求体提取关键字段 + 消息内容预览 + 原始 JSON 片段。"""
+    out: dict[str, Any] = {"bytes": len(raw)}
+    if raw:
+        out["raw_json"] = _clip(raw.decode("utf-8", "replace"), 3000)
+    if not isinstance(body, dict):
+        out["note"] = f"请求体类型为 {type(body).__name__}，非 JSON 对象"
+        return out
+    keys = ("model", "stream", "temperature", "top_p", "max_tokens", "n",
+            "stop", "frequency_penalty", "presence_penalty", "user",
+            "response_format", "seed")
+    for key in keys:
+        if key in body:
+            out[key] = body.get(key)
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        out["tools_count"] = len(tools)
+        out["tools"] = [
+            (t.get("function") or {}).get("name") if isinstance(t, dict) else str(t)
+            for t in tools[:10]
+        ]
+    msgs = body.get("messages")
+    if isinstance(msgs, list):
+        out["message_count"] = len(msgs)
+        lines: list[dict[str, Any]] = []
+        for i, m in enumerate(msgs[:10], 1):
+            if isinstance(m, dict):
+                lines.append({
+                    "index": i,
+                    "role": str(m.get("role", "")),
+                    "content": _clip(_stringify(m.get("content")), 500),
+                    "has_tool_calls": bool(m.get("tool_calls")),
+                })
+            else:
+                lines.append({"index": i, "role": "?", "content": _clip(str(m), 500)})
+        out["messages"] = lines
+        if len(msgs) > 10:
+            out["messages_omitted"] = len(msgs) - 10
+    if "prompt" in body:
+        out["prompt"] = _clip(_stringify(body.get("prompt")), 1000)
+    out["other_keys"] = [k for k in body if k not in keys and k not in
+                         ("messages", "tools", "prompt")]
+    return out
+
+
+def _summarize_response(body: bytes, headers: dict[str, str]) -> dict[str, Any]:
+    """从响应体提取 id/model/usage/内容预览等，供详情窗口展示。"""
+    out: dict[str, Any] = {"bytes": len(body)}
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        out["preview"] = _clip(body.decode("utf-8", "replace"), 1000)
+        return out
+    out["raw_json"] = _clip(body.decode("utf-8", "replace"), 3000)
+    if not isinstance(obj, dict):
+        return out
+    out["object"] = obj.get("object")
+    if "error" in obj:
+        err = obj["error"]
+        out["error"] = err if isinstance(err, dict) else str(err)
+        return out
+    for key in ("id", "model", "created", "status", "version", "server"):
+        if key in obj:
+            out[key] = obj.get(key)
+    if isinstance(obj.get("usage"), dict):
+        out["usage"] = obj["usage"]
+    data = obj.get("data")
+    if isinstance(data, list):
+        out["data_count"] = len(data)
+        out["models_preview"] = [d.get("id") for d in data[:8] if isinstance(d, dict)]
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        c = choices[0]
+        out["finish_reason"] = c.get("finish_reason")
+        msg = c.get("message")
+        if isinstance(msg, dict):
+            out["content"] = _clip(_stringify(msg.get("content")), 1000)
+            if msg.get("tool_calls"):
+                out["tool_calls"] = msg["tool_calls"]
+            if msg.get("reasoning_content"):
+                out["reasoning_content"] = _clip(str(msg["reasoning_content"]), 500)
+        if c.get("text") is not None:
+            out["text"] = _clip(str(c["text"]), 1000)
+    upstream_obj = obj.get("upstream")
+    if isinstance(upstream_obj, dict):
+        ep = upstream_obj.get("endpoint") or {}
+        out["upstream_port"] = ep.get("port") if isinstance(ep, dict) else None
+        out["upstream_ok"] = upstream_obj.get("ok")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -382,9 +536,61 @@ class Handler(BaseHTTPRequestHandler):
 
     handlers = ApiHandlers(SETTINGS)
 
+    # -- 请求上下文（结构化日志） -------------------------------------------
+
+    def _begin_request(self, method: str) -> dict[str, Any]:
+        """每个请求建立独立上下文。
+
+        Handler 实例虽在 keep-alive 连接上复用，但每次 do_* 都会重新调用本方法，
+        因此不会把上一个请求的详情串到下一个请求上。
+        """
+        parsed = urlparse(self.path)
+        host, port = SETTINGS.host, SETTINGS.port
+        ctx: dict[str, Any] = {
+            "method": method,
+            "path": parsed.path,
+            "query": parsed.query,
+            "full_url": f"http://{host}:{port}{self.path}",
+            "client": f"{self.client_address[0]}:{self.client_address[1]}",
+            "start_iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "headers": _safe_headers(dict(self.headers.items())),
+            "service": f"{SERVER_NAME} v{SERVER_FULL_VERSION}",
+            "bind": f"{host}:{port}",
+            "status": None,
+            "request": None,
+            "response": None,
+            "error": None,
+            "model_label": "",
+            "stream": False,
+            "request_bytes": 0,
+        }
+        self._req_ctx = ctx
+        return ctx
+
+    @staticmethod
+    def _ctx_of(handler: "Handler") -> dict[str, Any] | None:
+        ctx = getattr(handler, "_req_ctx", None)
+        return ctx if isinstance(ctx, dict) else None
+
+    def _record_error(self, exc: BaseException, with_traceback: bool = False) -> None:
+        ctx = self._ctx_of(self)
+        if ctx is None:
+            return
+        ctx["error"] = {
+            "type": type(exc).__name__,
+            "message": str(exc),
+            "http_status": getattr(exc, "http_status", None),
+            "code": getattr(exc, "code", None),
+            "traceback": _clip(traceback.format_exc(), 2000) if with_traceback else "",
+        }
+
     # -- 通用响应 ----------------------------------------------------------
 
     def _send(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        ctx = self._ctx_of(self)
+        if ctx is not None:
+            ctx["status"] = status
+            ctx["response"] = _summarize_response(body, headers)
         self.send_response(status)
         for key, value in headers.items():
             self.send_header(key, value)
@@ -431,11 +637,19 @@ class Handler(BaseHTTPRequestHandler):
     # -- 请求体读取 --------------------------------------------------------
 
     def _read_body(self) -> Any:
+        ctx = self._ctx_of(self)
         length_raw = self.headers.get("Content-Length")
         length = int(length_raw) if length_raw and length_raw.isdigit() else 0
+        if ctx is not None:
+            ctx["request_bytes"] = length
         if length <= 0:
+            if ctx is not None:
+                ctx["request"] = {"bytes": 0, "note": "本次请求无请求体（Content-Length 为 0）"}
             return {}
         if length > SETTINGS.max_body_bytes:
+            if ctx is not None:
+                ctx["request"] = {"bytes": length,
+                                  "note": f"请求体超过上限 {SETTINGS.max_body_bytes} 字节，未读取"}
             raise proto.ApiError(
                 f"请求体超过上限 {SETTINGS.max_body_bytes} 字节",
                 http_status=413, error_type="invalid_request_error",
@@ -445,13 +659,23 @@ class Handler(BaseHTTPRequestHandler):
         if not raw:
             return {}
         try:
-            return json.loads(raw.decode("utf-8"))
+            obj = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if ctx is not None:
+                ctx["request"] = {
+                    "bytes": len(raw),
+                    "raw_json": _clip(raw.decode("utf-8", "replace"), 3000),
+                    "parse_error": str(exc),
+                }
             raise proto.ApiError(
                 f"请求体不是合法 JSON：{exc}",
                 http_status=400, error_type="invalid_request_error",
                 code="invalid_json",
             ) from exc
+        if ctx is not None:
+            ctx["request"] = _summarize_request(obj, raw)
+            ctx["stream"] = bool(obj.get("stream")) if isinstance(obj, dict) else False
+        return obj
 
     # -- HTTP 方法 ---------------------------------------------------------
 
@@ -461,6 +685,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         started = time.time()
         path = urlparse(self.path).path.rstrip("/") or "/"
+        self._begin_request("GET")
         try:
             err = self._check_auth()
             if err:
@@ -486,10 +711,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(status, headers, body)
         except proto.ApiError as exc:
+            self._record_error(exc)
             self._send_error_obj(exc)
         except upstream.UpstreamError as exc:
+            self._record_error(exc)
             self._send_upstream_error(exc)
         except Exception as exc:  # noqa: BLE001
+            self._record_error(exc, with_traceback=True)
             self._send_internal(exc)
         finally:
             self._log_request("GET", path, started)
@@ -497,9 +725,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         started = time.time()
         path = urlparse(self.path).path.rstrip("/") or "/"
+        ctx = self._begin_request("POST")
         try:
             err = self._check_auth()
             if err:
+                self._record_error(err)
                 self._send_error_obj(err)
                 return
             body = self._read_body()
@@ -509,6 +739,7 @@ class Handler(BaseHTTPRequestHandler):
             def _am(model_repr: str) -> None:
                 # chat_completions 可能回调多次（先请求名，后真实路由名），后者覆盖前者
                 self._req_model = model_repr  # type: ignore[attr-defined]
+                ctx["model_label"] = model_repr
 
             if path == "/v1/chat/completions":
                 status, headers, payload = self.handlers.chat_completions(body, on_model=_am)
@@ -535,10 +766,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(status, headers, payload)
         except proto.ApiError as exc:
+            self._record_error(exc)
             self._send_error_obj(exc)
         except upstream.UpstreamError as exc:
+            self._record_error(exc)
             self._send_upstream_error(exc)
         except Exception as exc:  # noqa: BLE001
+            self._record_error(exc, with_traceback=True)
             self._send_internal(exc)
         finally:
             self._log_request("POST", path, started, getattr(self, "_req_model", ""))
@@ -546,6 +780,12 @@ class Handler(BaseHTTPRequestHandler):
     # -- 流式发送 ----------------------------------------------------------
 
     def _send_stream(self, headers: dict[str, str], frames: Any) -> None:
+        ctx = self._ctx_of(self)
+        if ctx is not None:
+            ctx["status"] = 200
+            ctx["stream"] = True
+            ctx["response"] = {"bytes": 0, "chunks": 0,
+                               "note": "SSE 流式响应（text/event-stream）"}
         self.send_response(200)
         for key, value in headers.items():
             self.send_header(key, value)
@@ -556,12 +796,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.end_headers()
         self.close_connection = True
+        chunks = 0
+        size = 0
         try:
             for frame in frames:
                 self.wfile.write(frame)
                 self.wfile.flush()
+                chunks += 1
+                size += len(frame)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
+            pass  # 客户端提前断开，属预期
+        finally:
+            if ctx is not None and isinstance(ctx.get("response"), dict):
+                ctx["response"].update({"bytes": size, "chunks": chunks})
 
     # -- 错误 --------------------------------------------------------------
 
@@ -587,14 +834,29 @@ class Handler(BaseHTTPRequestHandler):
                      extra: str = "") -> None:
         if SETTINGS.log_requests and path != "/ready":  # /ready 为高频探活，不记录
             ms = int((time.time() - started) * 1000)
-            detail = f" {extra}" if extra else ""
-            log(f"{method} {path}{detail} ({ms}ms)")
+            label = f" {extra}" if extra else ""
+            text = f"{method} {path}{label} ({ms}ms)"
+            ctx = self._ctx_of(self)
+            structured: dict[str, Any] = dict(ctx) if ctx is not None else {}
+            structured.update({
+                "summary": text,
+                "kind": "http_request",
+                "log_level": "error" if structured.get("error") else "request",
+                "duration_ms": ms,
+                "end_iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "model_label": extra or structured.get("model_label", ""),
+                "upstream_port_file": str(getattr(upstream, "PORT_FILE", "（未提供）")),
+                "auth_enabled": SETTINGS.auth_enabled,
+                "cors_allow_origin": SETTINGS.cors_allow_origin,
+            })
+            log(text, detail=structured, level="request")
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         pass  # 由 _log_request 统一输出，屏蔽基类默认日志
 
     def handle_one_request(self) -> None:
-        """抑制客户端主动断连导致的堆栈刷屏（属正常网络行为）。"""
+        """每次请求前清空上下文，避免 keep-alive 复用实例时串扰；并抑制断连刷屏。"""
+        self._req_ctx = None
         try:
             super().handle_one_request()
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):

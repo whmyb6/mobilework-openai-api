@@ -216,6 +216,10 @@ mobilework-openai-api/
 ├── version.py              版本控制：单一版本来源 + 变更历史
 ├── server_gui.py           独立 Windows GUI 服务端（日志 + 模型清单）
 ├── bench_concurrency.py    并发压测脚本（纯标准库）
+├── test_gui_smoke.py       GUI 新功能冒烟测试
+├── test_log_detail.py      结构化日志详情回归测试（含单窗口/2000 行裁剪）
+├── concurrency-report.md   并发能力评估报告
+├── .gitignore              排除日志 / 缓存 / 截图等运行产物
 ├── tests/
 │   ├── mock_upstream.py    Mock 上游（11 种故障剧本）
 │   ├── test_protocol.py    协议单元测试（56 项）
@@ -556,14 +560,14 @@ POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
 
 ### 版本信息
 
-当前版本：**v1.1.0**（构建 2026-11-30，stage=stable）
+当前版本：**v1.2.0**（构建 2026-11-30，stage=stable）
 
 | 位置 | 显示方式 |
 | --- | --- |
-| 主界面标题栏 | 蓝色徽标 `v1.1.0`（**可点击**，弹出版本详情与变更历史） |
-| 窗口标题 | `MobileWork OpenAI 兼容服务 v1.1.0 —— 服务端` |
-| 启动日志 | `mobilework-openai-api v1.1.0（构建 2026-11-30）已启动` |
-| 自检输出 | `服务：mobilework-openai-api v1.1.0（构建 2026-11-30）` |
+| 主界面标题栏 | 蓝色徽标 `v1.2.0`（**可点击**，弹出版本详情与变更历史） |
+| 窗口标题 | `MobileWork OpenAI 兼容服务 v1.2.0 —— 服务端` |
+| 启动日志 | `mobilework-openai-api v1.2.0（构建 2026-11-30）已启动` |
+| 自检输出 | `服务：mobilework-openai-api v1.2.0（构建 2026-11-30）` |
 | HTTP API | `GET /version` 返回完整版本信息 |
 
 ### GET /version
@@ -571,11 +575,12 @@ POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
 ```json
 {
   "server": "mobilework-openai-api",
-  "version": "1.1.0",
-  "full_version": "1.1.0",
+  "version": "1.2.0",
+  "full_version": "1.2.0",
   "stage": "stable",
   "build_date": "2026-11-30",
   "history": [
+    {"version": "1.2.0", "date": "2026-11-30", "changes": "..."},
     {"version": "1.1.0", "date": "2026-11-30", "changes": "..."},
     {"version": "1.0.0", "date": "2026-11-27", "changes": "..."}
   ]
@@ -588,6 +593,65 @@ POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
 - 发布新版本只需修改 `version.py`：更新 `__version__` 并在 `HISTORY` 顶部追加变更记录；
 - `server.py` / `server_gui.py` / HTTP 端点全部从 `version.py` 读取，避免版本号散落；
 - `full_version()` 在 stage 为 dev/alpha/beta 时追加后缀（如 `1.2.0-dev`），stable 不加。
+
+---
+
+## 十七、日志详情与地址复制（v1.2.0）
+
+### 改进前的问题
+
+旧版双击日志行只把**同一行紧凑文本**再显示一遍，且每次双击都会新建一个窗口，
+既没有细节，又会堆叠出多个窗口。
+
+### 服务端：结构化请求上下文
+
+`server.log()` 新增可选 `detail` 参数（旧版两参数 sink 仍兼容）。每个 HTTP 请求
+由 `Handler` 采集独立上下文，随日志事件一起送入 GUI：
+
+| 类别 | 字段 |
+| --- | --- |
+| 概览 | 方法、路径、查询串、完整 URL、客户端地址、开始/结束时间、耗时、HTTP 状态码、绑定地址、服务版本 |
+| 请求 | 请求头（`Authorization` / `X-API-Key` / `Cookie` **自动脱敏**）、请求体字节数、`model` / `stream` / `temperature` / `max_tokens`、`messages` 逐条内容与角色、工具函数列表、原始请求 JSON |
+| 响应 | 响应体大小、SSE 分块数、`id` / `model` / `finish_reason` / `usage`、回复内容、思维链、原始响应 JSON |
+| 错误 | 异常类型、消息、HTTP 状态、错误码、完整调用堆栈 |
+| 环境 | 上游端口文件、鉴权开关、CORS、累计请求/错误数、全部 HTTP 地址 |
+
+上下文保存在 **Handler 实例**上（每个连接一个实例），并在 `handle_one_request()`
+每次请求前清空，因此 keep-alive 复用连接或多线程并发都不会串扰。
+
+### GUI：唯一详情窗口 + 分区渲染
+
+- **始终只有一个详情窗口**：`_show_log_detail()` 复用同一个 `Toplevel`，
+  重复双击只刷新内容、更新标题并置顶，不再新建窗口；关闭后引用置空，下次再建。
+- **8 个分区**：① 日志原文（完整未截断）② 请求概览 ③ 请求头（脱敏）
+  ④ 请求体 ⑤ 响应 ⑥ 错误详情 ⑦ 服务与地址 ⑧ 操作提示，按颜色区分字段。
+- **普通运行日志也有细节**：启动横幅、界面操作、模型加载等无请求上下文的日志，
+  会展示原文、级别、记录时间与当前服务环境和全部地址。
+- **行数对齐**：一条事件严格对应面板一行（正文内换行转义为 `\n`，原文保留在记录中）；
+  2000 行裁剪时详情记录用 `deque` 同步弹出，双击行号与记录严格对应。
+
+### HTTP 地址复制
+
+| 入口 | 可复制内容 |
+| --- | --- |
+| 主界面操作条「⧉ 复制对话补全地址」 | `/v1/chat/completions` 完整地址 |
+| 地址栏**左键** | 直接复制对话补全地址 |
+| 地址栏**右键**菜单 | 对话补全 / 模型清单 / 模型总览 / 健康检查 / 版本信息 / `base_url` |
+| 详情窗口按钮 | 复制全部详情、日志原文、对话补全地址、`curl` 示例命令 |
+
+所有地址按当前绑定的 host/port 动态生成，改端口后无需手工调整。
+
+### 回归测试
+
+```bash
+python test_log_detail.py
+```
+
+覆盖：真实 HTTP 请求的结构化字段完整性、非法 JSON / 参数越界 / 404 的错误详情、
+敏感头脱敏、事件队列传递、2000 行裁剪与序号对齐、8 分区渲染、地址与 curl 生成；
+在含 tkinter 的 Python 环境下还会验证「连续双击始终复用一个窗口」。
+
+---
 
 > 本项目由 MobileWork AI 生成。
 > MobileWork AI生成
