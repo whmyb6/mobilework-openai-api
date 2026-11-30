@@ -214,7 +214,10 @@ mobilework-openai-api/
 ├── mw_upstream.py          上游客户端：端口发现 / 模型调用 / SSE 解析
 ├── config.py               配置：环境变量解析与安全默认值
 ├── version.py              版本控制：单一版本来源 + 变更历史
-├── server_gui.py           独立 Windows GUI 服务端（日志 + 模型清单）
+├── server_gui.py           独立 Windows GUI 服务端（日志 + 模型清单 + 系统托盘）
+├── launcher.py             PyInstaller 打包入口（exe 默认 8788 + GUI + 托盘）
+├── packaging.spec          打包配置（图标 / 资源嵌入 / 单文件）
+├── assets/                 app.ico、tray_16/32.png、app_256.png（应用与托盘图标）
 ├── bench_concurrency.py    并发压测脚本（纯标准库）
 ├── test_gui_smoke.py       GUI 新功能冒烟测试
 ├── test_log_detail.py      结构化日志详情回归测试（含单窗口/2000 行裁剪）
@@ -560,14 +563,14 @@ POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
 
 ### 版本信息
 
-当前版本：**v1.2.0**（构建 2026-11-30，stage=stable）
+当前版本：**v1.3.0**（构建 2026-11-30，stage=stable）
 
 | 位置 | 显示方式 |
 | --- | --- |
-| 主界面标题栏 | 蓝色徽标 `v1.2.0`（**可点击**，弹出版本详情与变更历史） |
-| 窗口标题 | `MobileWork OpenAI 兼容服务 v1.2.0 —— 服务端` |
-| 启动日志 | `mobilework-openai-api v1.2.0（构建 2026-11-30）已启动` |
-| 自检输出 | `服务：mobilework-openai-api v1.2.0（构建 2026-11-30）` |
+| 主界面标题栏 | 蓝色徽标 `v1.3.0`（**可点击**，弹出版本详情与变更历史） |
+| 窗口标题 | `MobileWork OpenAI 兼容服务 v1.3.0 —— 服务端` |
+| 启动日志 | `mobilework-openai-api v1.3.0（构建 2026-11-30）已启动` |
+| 自检输出 | `服务：mobilework-openai-api v1.3.0（构建 2026-11-30）` |
 | HTTP API | `GET /version` 返回完整版本信息 |
 
 ### GET /version
@@ -575,11 +578,12 @@ POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
 ```json
 {
   "server": "mobilework-openai-api",
-  "version": "1.2.0",
-  "full_version": "1.2.0",
+  "version": "1.3.0",
+  "full_version": "1.3.0",
   "stage": "stable",
   "build_date": "2026-11-30",
   "history": [
+    {"version": "1.3.0", "date": "2026-11-30", "changes": "..."},
     {"version": "1.2.0", "date": "2026-11-30", "changes": "..."},
     {"version": "1.1.0", "date": "2026-11-30", "changes": "..."},
     {"version": "1.0.0", "date": "2026-11-27", "changes": "..."}
@@ -593,6 +597,51 @@ POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
 - 发布新版本只需修改 `version.py`：更新 `__version__` 并在 `HISTORY` 顶部追加变更记录；
 - `server.py` / `server_gui.py` / HTTP 端点全部从 `version.py` 读取，避免版本号散落；
 - `full_version()` 在 stage 为 dev/alpha/beta 时追加后缀（如 `1.2.0-dev`），stable 不加。
+
+---
+
+## 十八、Windows 托盘常驻与打包 exe（v1.3.0）
+
+### 系统托盘行为
+
+GUI 服务端默认**常驻系统托盘**（`pystray`）：
+
+| 交互 | 行为 |
+| --- | --- |
+| 点击窗口 **×（关闭）** | **隐藏**到托盘（服务继续运行） |
+| **最小化**窗口 | 隐藏到托盘 |
+| 托盘**左键双击**图标 | 显示主界面 |
+| 托盘**右键**菜单 | ① 显示主界面（默认项，双击等效）② 开机自启（勾选=开）③ 退出服务 |
+
+> 无 `pystray` 或托盘初始化失败时自动降级：关闭窗口 = 真正退出（保持旧行为）。
+
+### 开机自动启动
+
+托盘菜单「开机自启」项写入 **HKCU\Software\Microsoft\Windows\CurrentVersion\Run**
+（键名 `MobileWorkOpenAIAPI`），无需管理员权限、仅对当前用户生效；
+注册的启动命令默认指向 **port 8788，GUI 托盘模式**。
+
+### 打包 exe
+
+依赖（已装到 D 盘虚拟环境 `D:/MobileWork/2026-11-26-17-19-41/_pack_env/`）：
+`pyinstaller`、`pystray`、`pillow`。
+
+```bash
+# 一键打包（输出 dist/mobilework-openai-api.exe，单文件，无控制台）
+D:/MobileWork/2026-11-26-17-19-41/_pack_env/Scripts/pyinstaller.exe packaging.spec --noconfirm
+```
+
+打包产物特点：
+
+- **单文件** `mobilework-openai-api.exe`（约 16.4 MB，内置 Python 3.11 + 依赖，免安装）；
+- 双击默认启动 **8788 端口** + GUI + 托盘，日志写到 exe 同级 `logs/server_gui.log`；
+- 支持参数：`--port 8789` 指定端口、`--logfile <path>` 指定日志、`--require-auth` 启用鉴权；
+- **应用图标**：`assets/app.ico`（多尺寸，exe 与窗口共用）、`tray_16/32.png`（托盘）；
+- 图标资源在打包时通过 `spec` 的 `datas` 嵌入，运行时经 `_resource_path()` 从
+  `sys._MEIPASS` 解包目录读取，不依赖源码相对路径。
+
+> 已部署实例：`D:/MobileWork/mobilework-openai-api-service/mobilework-openai-api.exe`
+> （稳定路径，注册表自启项即指向它）。
 
 ---
 
@@ -651,7 +700,4 @@ python test_log_detail.py
 敏感头脱敏、事件队列传递、2000 行裁剪与序号对齐、8 分区渲染、地址与 curl 生成；
 在含 tkinter 的 Python 环境下还会验证「连续双击始终复用一个窗口」。
 
----
-
-> 本项目由 MobileWork AI 生成。
-> MobileWork AI生成
+（README 其余章节为历史记录，按需查阅。）

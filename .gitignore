@@ -40,3 +40,8 @@ Thumbs.db
 .env.*
 *.key
 secrets.*
+
+# ---- 打包产物与本地构建目录（不入库）----
+_pack_env/
+_baseline_v110/
+_exe_*.log

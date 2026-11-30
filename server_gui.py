@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -30,11 +32,51 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-ROOT_DIR = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import server as srv  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# 图标资源
+# ---------------------------------------------------------------------------
+
+APP_ICON = "app.ico"      # 窗口 / exe 图标（多尺寸）
+TRAY_ICON16 = "tray_16.png"  # 系统托盘小图标（16px）
+TRAY_ICON32 = "tray_32.png"  # 系统托盘大图标（32px，Windows 高分屏）
+
+
+def _resource_path(name: str) -> str | None:
+    """定位资源文件：优先 PyInstaller 解包目录（_MEIPASS），其次源码目录。
+
+    打包后图标与源码隔离，不能依赖 __file__ 相对路径。
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cand = os.path.join(base, name)
+        if os.path.exists(cand):
+            return cand
+    cand = os.path.join(ROOT_DIR, name)
+    if os.path.exists(cand):
+        return cand
+    # 相对当前目录（如从 assets/ 子目录启动的测试场景）
+    cand = os.path.join(ROOT_DIR, "assets", name)
+    if os.path.exists(cand):
+        return cand
+    return None
+
+
+def load_tray_image(size: int = 32):
+    """加载托盘图标为 PIL Image（供 pystray 使用），失败返回 None。"""
+    path = _resource_path(TRAY_ICON32 if size >= 32 else TRAY_ICON16)
+    if not path:
+        return None
+    try:
+        from PIL import Image
+        return Image.open(path)
+    except Exception:  # noqa: BLE001
+        return None
 
 # ---------------------------------------------------------------------------
 # 日志事件
@@ -125,6 +167,10 @@ class ServerGui:
         self._detail_seq = 0
         #: 所有弹出窗口（版本信息、日志详情），关闭窗口时统一清理
         self._top_windows: set = set()
+        #: 系统托盘图标（pystray 实例；无 pystray 或失败时为 None，仅降级用经典关闭）
+        self.tray_icon = None
+        #: 是否「关闭/最小化只隐藏到托盘」（无托盘则退化为真实关闭）
+        self.tray_enabled = False
 
         if getattr(args, "logfile", None):
             try:
@@ -136,6 +182,7 @@ class ServerGui:
         srv.set_log_sink(self._sink)
 
         self._build_window()
+        self._init_tray()
         self._schedule_pump()
 
         # 自动启动服务
@@ -169,6 +216,13 @@ class ServerGui:
         self.root.geometry("1280x820")
         self.root.minsize(1000, 660)
         self.root.configure(bg="#1e1e24")
+        # 主窗口图标（exe 打包后由资源路径提供；失败则用 tk 默认图标）
+        icon_path = _resource_path(APP_ICON)
+        if icon_path:
+            try:
+                self.root.iconbitmap(icon_path)
+            except (tk.TclError, Exception):  # noqa: BLE001
+                pass
 
         style = ttk.Style()
         try:
@@ -248,7 +302,13 @@ class ServerGui:
         self._build_models_tab()
         self._build_log_tab()
 
+        # 关闭窗口 = 隐藏到托盘（托盘不可用时退化为真实退出）
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # 最小化窗口 = 隐藏到托盘（Windows 托盘常驻的常见交互）
+        try:
+            self.root.bind("<Unmap>", self._on_minimize_hide)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------
     # 版本信息
@@ -1111,10 +1171,167 @@ class ServerGui:
             self.bus.push("error", f"保存失败：{exc}")
 
     # ------------------------------------------------------------------
+    # 系统托盘
+    # ------------------------------------------------------------------
+
+    #: 开机自启注册表项名（HKCU\...\Run），仅影响当前用户、无需管理员
+    AUTOSTART_RUN_NAME = "MobileWorkOpenAIAPI"
+
+    def _autostart_command(self) -> str:
+        """开机自启命令行：优先 exe（打包后），否则当前 python + server_gui.py。"""
+        exe = os.path.normpath(sys.executable)
+        if getattr(sys, "frozen", False):  # PyInstaller 单文件
+            cmd = f'"{exe}"'
+        else:
+            script = os.path.join(ROOT_DIR, "server_gui.py")
+            cmd = f'"{exe}" "{script}" --gui'
+        return cmd
+
+    def _is_autostart_enabled(self) -> bool:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                0, winreg.KEY_READ) as key:
+                winreg.QueryValueEx(key, self.AUTOSTART_RUN_NAME)
+            return True
+        except OSError:
+            return False
+
+    def set_autostart(self, enable: bool) -> None:
+        """写入/删除 HKCU 启动项（无需管理员权限）。"""
+        try:
+            import winreg
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path)
+            try:
+                if enable:
+                    winreg.SetValueEx(key, self.AUTOSTART_RUN_NAME, 0,
+                                      winreg.REG_SZ, self._autostart_command())
+                else:
+                    try:
+                        winreg.DeleteValue(key, self.AUTOSTART_RUN_NAME)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                winreg.CloseKey(key)
+            self.bus.push("ok", ("已启用开机自启动。" if enable
+                                 else "已关闭开机自启动。"))
+        except Exception as exc:  # noqa: BLE001
+            self.bus.push("error", f"设置开机自启失败：{exc}")
+
+    def toggle_autostart(self) -> None:
+        self.set_autostart(not self._is_autostart_enabled())
+
+    def _init_tray(self) -> None:
+        """创建系统托盘图标；失败时降级为经典关闭行为。"""
+        try:
+            import pystray
+            from pystray import MenuItem
+        except Exception:  # noqa: BLE001
+            self.bus.push("info", "未安装 pystray，托盘不可用（关闭窗口将直接退出）。")
+            self.tray_enabled = False
+            return
+        image = load_tray_image(32)
+        if image is None:
+            self.bus.push("info", "托盘图标资源缺失，托盘不可用。")
+            self.tray_enabled = False
+            return
+
+        def _show_window(_icon=None, _item=None) -> None:
+            self.show_window()
+
+        def _toggle_autostart(icon, item) -> None:
+            self.toggle_autostart()
+            _refresh_autostart_item()
+
+        def _exit_app(_icon=None, _item=None) -> None:
+            self.quit_app()
+
+        def _refresh_autostart_item() -> None:
+            try:
+                checked = self._is_autostart_enabled()
+                self.tray_menu.insert(2, MenuItem("开机自启（当前：{}）".format(
+                    "开" if checked else "关"),
+                    _toggle_autostart, checked=checked))
+            except Exception:  # noqa: BLE001
+                pass
+
+        menu = pystray.Menu(
+            MenuItem("显示主界面", _show_window, default=True),
+            MenuItem("开机自启", _toggle_autostart,
+                     checked=lambda item: self._is_autostart_enabled()),
+            MenuItem("退出服务", _exit_app),
+        )
+        try:
+            self.tray_icon = pystray.Icon(
+                "MobileWorkOpenAIAPI", image, "MobileWork OpenAI 兼容服务",
+                menu=menu)
+            self.tray_enabled = True
+            self.bus.push("ok", "系统托盘已就绪：关闭/最小化窗口将隐藏到托盘。")
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            self.bus.push("error", f"托盘初始化失败：{exc}")
+            self.tray_enabled = False
+
+    def _on_minimize_hide(self, event) -> None:
+        """窗口最小化（Unmap）时：若托盘可用则隐藏窗口，否则放行。"""
+        if not self.tray_enabled:
+            return
+        # 仅当窗口确实被最小化/隐藏（而非 iconify 期间的状态切换）才拦截
+        try:
+            if self.root.state() == "iconic":
+                self.root.withdraw()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def show_window(self) -> None:
+        """从托盘恢复主窗口：显示、置顶、恢复大小。"""
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def quit_app(self) -> None:
+        """托盘「退出服务」：真正退出进程（先停服务，再销毁窗口与托盘）。"""
+        self.bus.push("ui", "用户从托盘选择「退出服务」，正在退出…")
+        try:
+            if self.httpd and self.running:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._logfh:
+            try:
+                self._logfh.close()
+            except OSError:
+                pass
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.root.after(200, self.root.destroy)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------
     # 收尾
     # ------------------------------------------------------------------
 
     def on_close(self) -> None:
+        # 托盘可用：关闭窗口 = 隐藏到托盘，服务继续保持运行
+        if self.tray_enabled:
+            self.bus.push("ui", "窗口已隐藏到系统托盘（服务继续运行）。")
+            try:
+                self.root.withdraw()
+            except Exception:  # noqa: BLE001
+                pass
+            return
         self.bus.push("ui", "关闭窗口，正在停止服务…")
         try:
             if self.httpd and self.running:
