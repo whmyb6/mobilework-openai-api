@@ -1,0 +1,593 @@
+---
+AIGC:
+  Label: '1'
+  ContentProducer: '中移九天人工智能科技（北京）有限公司'
+  ProduceID: 'f3e32116-de33-429a-97cd-ce4738ba6f45'
+  ReservedCode1: '1.0'
+  ContentPropagator: '中移九天人工智能科技（北京）有限公司'
+  PropagateID: 'c123a2a7-a2c6-4177-9752-65f3a5d8e2e7'
+  ReservedCode2: ''
+---
+# MobileWork OpenAI 兼容 Web Services API
+
+把**本机 MobileWork 客户端内置的大模型**，以 **OpenAI 协议兼容** 的 HTTP API 暴露出去，
+供任何 OpenAI SDK、开源客户端或自有业务系统直接调用。
+
+> 改写自 MCP 项目 `mobilework-llm-mcp` 的模型调用实现原理：保留其经实测验证的
+> 端口动态发现、上游路由、SSE 解析与参数边界等核心判断，把对外协议由
+> **MCP / JSON-RPC（stdio）** 改为 **REST + OpenAI 协议（HTTP）**。
+
+- **零第三方依赖**：仅使用 Python 标准库
+- **标准 OpenAI 协议**：`/v1/chat/completions`、`/v1/models`，支持 `stream=true`
+- **可直接换 base_url**：现有 OpenAI SDK 代码改一个地址即可接入
+- **默认只绑定回环地址**，可选 API Key 校验
+
+---
+
+## 一、快速开始
+
+```powershell
+cd D:\MobileWork\2026-11-26-17-19-41\mobilework-openai-api
+
+python server.py --self-test      # 自检：配置 + 上游健康 + 模型清单
+python server.py                  # 启动服务（默认 127.0.0.1:8788）
+python server.py --port 8899      # 指定端口
+```
+
+启动后：
+
+| 路由 | 方法 | 说明 |
+| --- | --- | --- |
+| `/v1/chat/completions` | POST | 对话补全（`stream=true` 为流式） |
+| `/v1/models` | GET | 模型清单（OpenAI 格式） |
+| `/v1/models/{id}` | GET | 单个模型详情 |
+| `/v1/completions` | POST | 旧版文本补全（映射到 chat） |
+| `/v1/embeddings` | POST | 明确返回不支持（上游无该能力） |
+| `/health` | GET | 服务与上游健康检查 |
+
+---
+
+## 二、请求示例
+
+### 2.1 Python（标准库）
+
+```python
+import json, urllib.request
+
+body = {
+    "model": "auto",
+    "messages": [{"role": "user", "content": "你好"}],
+    "max_tokens": 4000,
+}
+req = urllib.request.Request(
+    "http://127.0.0.1:8788/v1/chat/completions",
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=300) as resp:
+    print(json.load(resp)["choices"][0]["message"]["content"])
+```
+
+### 2.2 Python（openai SDK，仅换 base_url）
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8788/v1", api_key="not-needed")
+
+resp = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(resp.choices[0].message.content)
+
+# 流式
+for chunk in client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "从1数到5"}],
+    stream=True,
+):
+    delta = chunk.choices[0].delta
+    if delta.content:
+        print(delta.content, end="", flush=True)
+```
+
+### 2.3 PowerShell
+
+```powershell
+$body = @{ model="auto"; messages=@(@{role="user"; content="你好"}); max_tokens=2000 } |
+        ConvertTo-Json -Depth 6 -Compress
+Invoke-RestMethod -Uri "http://127.0.0.1:8788/v1/chat/completions" -Method POST `
+    -Body $body -ContentType "application/json; charset=utf-8"
+```
+
+### 2.4 curl
+
+```bash
+curl http://127.0.0.1:8788/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"你好"}],"max_tokens":2000}'
+```
+
+---
+
+## 三、模型选择
+
+`model` 字段支持两种写法：
+
+| 写法 | 含义 |
+| --- | --- |
+| `auto` | 使用默认 provider（`mw-auto`）自动路由 |
+| `moma-dsv4-1-flash-vip/dsv4.1-flash-vip` | 显式指定 `provider/model` |
+
+上游路由规则：`POST /p/<providerId>/chat/completions`。
+`GET /v1/models` 会列出所有可用组合，同时提供 provider 默认模型的裸 id 别名。
+
+---
+
+## 四、实现原理（与原 MCP 项目的对应关系）
+
+| 环节 | 原 MCP 项目 | 本项目 |
+| --- | --- | --- |
+| 对外协议 | MCP / JSON-RPC 2.0 over stdio | REST + OpenAI 协议 over HTTP |
+| 传输层 | `server.py` stdio 循环 | `server.py` `ThreadingHTTPServer` |
+| 协议层 | `rpc.py` JSON-RPC 消息类型 | `openai_protocol.py` OpenAI 请求/响应映射 |
+| 业务层 | `tools.py` 5 个 MCP 工具 | 直接暴露 HTTP 路由（无需工具包装） |
+| 接入层 | `mobilework_client.py` | `mw_upstream.py`（同一套端口发现与 SSE 解析） |
+| 上游路由 | `POST /p/<providerId>/chat/completions` | 同（完全复用） |
+| 端口发现 | 文件 → 环境变量 → 扫描回退 | 同（完全复用） |
+| 判活方式 | 「能得到 HTTP 响应」为准 | 同（完全复用） |
+
+**核心复用点（均来自实测结论）**：
+
+1. 上游为 OpenAI 兼容接口，路径 `POST /p/<providerId>/chat/completions`（**无 `/v1`**）
+2. 端口不固定，从 `%USERPROFILE%\.mobilework\model-proxy-port` 读取，带 4 级回退
+3. 上游仅监听 `127.0.0.1`，不校验 apiKey
+4. 判活不能看状态码（根路径返回 404），要看「是否有 HTTP 响应」
+5. `temperature` 为开区间 `(0, 2)`，`max_tokens ∈ [1, 262144)`
+6. 推理模型在 `reasoning` 字段消耗 token；流式响应**不发 `[DONE]`，靠连接关闭结束**
+7. 工具调用闭环：`assistant(content=null, tool_calls)` + `role=tool` + `tool_call_id`
+
+**相比 MCP 版本的增强**：
+
+- 标准 OpenAI 协议，生态工具（SDK / 客户端 / 网关）可直接接入
+- 可选 API Key 校验（`MW_API_KEYS` + `MW_REQUIRE_AUTH`）
+- 请求体大小上限（默认 8 MB），防超大输入
+- CORS 响应头，便于前端直连
+- 统一 OpenAI 风格错误对象（`message` / `type` / `param` / `code`）
+- 参数越界在本地拦截，避免无谓消耗算力
+
+---
+
+## 五、配置（环境变量）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MW_API_HOST` | `127.0.0.1` | 绑定地址 |
+| `MW_API_PORT` | `8788` | 监听端口 |
+| `MW_API_KEYS` | 空 | 允许的令牌，逗号分隔 |
+| `MW_REQUIRE_AUTH` | `false` | 是否强制校验令牌 |
+| `MOBILEWORK_TIMEOUT` | `300` | 上游请求超时（秒） |
+| `MOBILEWORK_PROXY_PORT` | 自动发现 | 显式指定上游端口 |
+| `MOBILEWORK_HOME` | `%USERPROFILE%\.mobilework` | MobileWork 数据目录 |
+| `MW_MAX_BODY_BYTES` | `8388608` | 请求体上限（字节） |
+| `MW_MAX_TOKENS_CEILING` | `262144` | `max_tokens` 上限 |
+| `MW_CORS_ALLOW_ORIGIN` | `*` | CORS 允许来源 |
+| `MW_LOG_REQUESTS` | `true` | 是否打印访问日志 |
+
+命令行参数（`--host` / `--port` / `--require-auth` / `--no-cors`）优先级高于环境变量。
+
+---
+
+## 六、测试
+
+四套测试，合计 **142 项断言**，全部通过：
+
+| 测试 | 文件 | 依赖真实客户端 | 断言数 | 内容 |
+| --- | --- | --- | --- | --- |
+| 协议单元测试 | `tests/test_protocol.py` | 否 | 56 | 参数校验、协议映射、SSE 打包、模型清单 |
+| 端到端测试 | `tests/test_e2e.py` | 否（Mock 上游） | 52 | HTTP 全链路、流式、错误码、路由 |
+| 鉴权与限额 | `tests/test_auth.py` | 否 | 9 | API Key 校验、请求体上限 |
+| 真实环境验证 | `tests/verify_live.py` | **是** | 25 | 真实模型对话、流式、函数调用 |
+
+```powershell
+python tests\test_protocol.py     # 单元测试
+python tests\test_e2e.py          # 端到端（自动拉起 Mock 上游与被测服务）
+python tests\test_auth.py         # 鉴权
+python tests\verify_live.py       # 真实环境（需先启动 MobileWork 客户端）
+```
+
+**真实环境实测结果**（端口 7820，路由模型 `dsv4_910C`）：
+
+- 非流式：2.5 秒返回，`finish=stop`，usage 完整
+- 流式：17 个 chunk，正文正确拼接为 `12345`
+- 函数调用：真实返回 `get_weather {"city": "北京"}`
+
+---
+
+## 七、目录结构
+
+```
+mobilework-openai-api/
+├── server.py               主服务：HTTP 路由、鉴权、流式转发、入口
+├── openai_protocol.py      OpenAI 协议映射：请求校验 / 响应构造 / SSE 打包
+├── mw_upstream.py          上游客户端：端口发现 / 模型调用 / SSE 解析
+├── config.py               配置：环境变量解析与安全默认值
+├── version.py              版本控制：单一版本来源 + 变更历史
+├── server_gui.py           独立 Windows GUI 服务端（日志 + 模型清单）
+├── bench_concurrency.py    并发压测脚本（纯标准库）
+├── tests/
+│   ├── mock_upstream.py    Mock 上游（11 种故障剧本）
+│   ├── test_protocol.py    协议单元测试（56 项）
+│   ├── test_e2e.py         端到端测试（52 项）
+│   ├── test_auth.py        鉴权与限额测试（9 项）
+│   └── verify_live.py      真实环境验证（25 项）
+└── README.md
+```
+
+---
+
+## 八、边界与合规
+
+1. **依赖 MobileWork 客户端运行状态**：客户端未启动、未登录或模型通道不可用时，服务返回 503 或上游错误。
+2. **仅限本机使用**：上游代理只监听 `127.0.0.1`；本服务默认也绑定回环地址。**不要**暴露到公网或多机共享——等同共享你本人的账号算力。
+3. **算力计入当前登录账号**：通过本服务发起的调用消耗本机登录账号的算力积分。
+4. **可能受客户端升级影响**：本项目基于对客户端本地接口的实测逆向，**非官方公开契约**；客户端升级后路径或字段变更需相应调整。
+5. **API Key 是本地令牌**：`MW_API_KEYS` 只是本服务自己的准入令牌，不是上游凭证；上游不校验 apiKey。
+
+> 涉及生产系统或对外服务时，建议先与平台接口人确认合规性。
+
+> 本项目由 MobileWork AI 生成。
+
+---
+
+## 九、Windows GUI 控制台（gui.py）
+
+提供图形化管理台，把服务与测试的**全部工作日志实时显示在界面上**。
+
+```powershell
+python gui.py                                  # 启动 GUI（默认端口 8788）
+python gui.py --port 8899 --autostart          # 启动后自动拉起服务
+python gui.py --autostart --autotest           # 启动后自动跑全部功能测试
+python gui.py --logfile ui.log --export-state state.txt   # 日志与界面状态落盘
+```
+
+### 界面构成
+
+| 区域 | 内容 |
+| --- | --- |
+| 服务控制 | 启动服务 / 停止服务 / 健康检查 |
+| 测试控制 | 运行全部功能测试 / 快速冒烟测试 |
+| 日志控制 | 清空日志 / 保存日志 |
+| 状态行 | 服务地址与运行状态、测试通过/失败统计、日志条数 |
+| 进度条 | 测试用例执行进度 |
+| 工作日志 | 服务进程输出 + 测试过程，实时滚动、分级着色 |
+
+### 日志分级着色
+
+| 级别 | 颜色 | 含义 |
+| --- | --- | --- |
+| `[UI]` | 紫 | 界面操作 |
+| `[服务]` | 蓝 | 服务生命周期 |
+| `[服务输出]` | 灰 | 服务进程原始 stdout |
+| `[测试]` STEP | 亮蓝 | 用例开始 |
+| `[测试]` ✓ | 绿 | 断言通过 |
+| `[测试]` ✗ | 红 | 断言失败或异常 |
+| `[健康]` | 绿/红 | 健康检查结果 |
+
+### GUI 内置的 16 项功能测试
+
+健康检查、模型清单、单模型详情、未知模型 404、非流式对话、流式对话（SSE）、
+函数调用、旧版补全、参数校验（空 messages / temperature 越界 / max_tokens 越界）、
+错误处理（坏 JSON / 未知 provider）、路由（embeddings 不支持 / 未知路径 404）、CORS 预检。
+
+### 设计要点
+
+- **线程安全**：后台线程只往队列投递事件，UI 线程用 `after()` 轮询消费（tkinter 非线程安全）；
+- **进程输出接管**：由 GUI 启动的服务，其 stdout/stderr 被逐行实时读入日志区；
+- **外部服务兼容**：若端口上已有服务在运行，自动探测并直接使用，不重复启动；
+- **轻量探活**：使用 `/ready`（不触发上游调用）判断就绪，避免 `/health` 的真实模型探测拖慢启动；
+- **断连降噪**：服务端抑制客户端主动断连的堆栈刷屏。
+
+### 实测结果（GUI 界面显示）
+
+```
+服务：运行中 http://127.0.0.1:8899
+测试：通过 16 项 / 失败 0 项
+日志 117 条
+进度条=100%
+```
+
+关键用例实测：健康检查 3.9s（上游端口 7820，路由模型 dsv4_910C）、
+非流式对话 3.1s、流式对话 59.6s（690 个分块，正文 `1 2 3 4 5`）、
+函数调用 4.5s（真实返回 `get_weather {"city": "北京"}`）。
+
+---
+
+## 十、新增端点：/ready
+
+| 端点 | 用途 | 是否触发上游调用 |
+| --- | --- | --- |
+| `/ready` | 轻量就绪探针（启动探活、负载均衡） | 否，毫秒级返回 |
+| `/health` | 完整健康检查（含上游真实探测） | 是，耗时数秒 |
+
+> 本项目由 MobileWork AI 生成。
+> MobileWork AI生成
+
+---
+
+## 十一、独立 GUI 服务端（server_gui.py）
+
+服务端现在是一个**可独立运行的 Windows GUI 应用程序**：界面即服务端主界面，
+实时显示全部工作日志，并可视化展示所有可用大模型。
+
+```powershell
+python server_gui.py                        # 独立启动 GUI 服务端
+python server_gui.py --port 8788 --logfile server.log
+python server.py --gui --port 8788          # 等价入口
+```
+
+> 与命令行模式（`python server.py`）的区别：命令行模式只写 stderr；
+> GUI 模式把日志接入界面面板，并展示模型清单。
+
+### 界面结构（2 个标签页）
+
+| 标签页 | 内容 |
+| --- | --- |
+| **模型清单** | 服务商汇总表 + 全部模型明细表 + 模型名称一览（可复制） |
+| **工作日志** | 全部服务输出：启动横幅、每个 HTTP 请求、上游调用、错误堆栈，实时滚动 |
+
+操作条：▶ 启动服务 / ■ 停止服务 / ⬤ 健康检查 / ⟳ 刷新模型 / 清空日志 / 保存日志
+
+状态行：服务地址与运行状态、`请求 N · 错误 N · 日志 N` 实时计数。
+
+### 模型清单展示内容
+
+**服务商汇总**：服务商 ID、显示名称、模型数、默认模型、上游地址
+
+**全部模型明细**（每行一个模型）：
+- 模型 ID（可直接用于 `model` 参数，如 `moma-dsv4-flash-hn/dsv4-flash-hn`）
+- 模型名称（显示名，如 `DeepSeek-V4-Flash-HN`）
+- 所属服务商、上下文窗口、输出上限、输入模态、是否默认
+
+**模型名称一览**：裸模型名列表，可一键「复制全部模型名」。
+
+### 实测结果（界面显示）
+
+```
+模型清单已加载：5 个服务商 / 5 个模型 / 10 条可调用条目
+  mw-auto（智能推荐）: auto
+  moma-coding-auto（MOMA系列）: moma/coding-auto
+  moma-dsv4-1-flash-vip（MOMA系列）: dsv4.1-flash-vip
+  moma-vip-dsv4-flash（MOMA系列）: moma-vip-dsv4-flash
+  moma-dsv4-flash-hn（MOMA系列）: dsv4-flash-hn
+```
+
+| 模型 ID | 名称 | 上下文 | 输出上限 | 模态 |
+| --- | --- | --- | --- | --- |
+| `mw-auto/auto` | 自动 | 389120 | 65536 | text |
+| `moma-coding-auto/moma/coding-auto` | auto | 196608 | 32768 | text |
+| `moma-dsv4-1-flash-vip/dsv4.1-flash-vip` | dsv4.1-flash-vip | 389120 | 65536 | text, image |
+| `moma-vip-dsv4-flash/moma-vip-dsv4-flash` | dsv4-flash-vip | 389120 | 65536 | text |
+| `moma-dsv4-flash-hn/dsv4-flash-hn` | DeepSeek-V4-Flash-HN | 327680 | 65536 | text |
+
+### 新增端点：/v1/models/catalog
+
+```
+GET /v1/models/catalog
+```
+
+返回按服务商分组的完整模型总览（供 GUI 与第三方工具消费）：
+
+```json
+{
+  "object": "catalog",
+  "provider_count": 5,
+  "model_count": 5,
+  "entry_count": 10,
+  "groups": [
+    {
+      "provider_id": "moma-dsv4-flash-hn",
+      "provider_name": "MOMA系列",
+      "default_model": "dsv4-flash-hn",
+      "models": [
+        {"id": "dsv4-flash-hn", "full_id": "moma-dsv4-flash-hn/dsv4-flash-hn",
+         "display_name": "DeepSeek-V4-Flash-HN", "context": 327680,
+         "output_limit": 65536, "input_modalities": ["text"], "is_default": true}
+      ]
+    }
+  ],
+  "entries": [...]
+}
+```
+
+### 重要修复：模型清单曾只返回 1 个模型
+
+原实现读取配置的 `providers` 键，而实际配置文件（`providers.jsonc`）使用的是
+opencode 格式的 **`provider`** 顶层键，导致只回退到内置的单个 `mw-auto/auto`。
+
+现已兼容两种格式：
+- `{ "provider": { "<id>": {...} } }` —— opencode 配置格式（实测格式）
+- `{ "providers": [ {...} ] }` —— 原数组格式
+
+同时解析并携带模型的 `limit.context` / `limit.output` / `modalities` 等详情。
+
+---
+
+## 十二、与客户端的分工
+
+| | 服务端（server.py --gui / server_gui.py） | 客户端（mobilework-client/gui.py） |
+| --- | --- | --- |
+| 定位 | 独立应用程序，提供 OpenAI 兼容 API | 独立应用程序，提供对话与任务管理界面 |
+| 进程 | 独立常驻，**不随客户端关闭而退出** | 独立运行 |
+| 启动职责 | 自行启动 HTTP 服务 | **只连接，不启动服务端** |
+| 界面重点 | 全部服务日志 + 模型清单 | 多会话对话 + 记忆 + 定时任务 |
+
+> 本项目由 MobileWork AI 生成。
+> MobileWork AI生成
+
+---
+
+## 十三、重要修复：裸模型名无法调用
+
+### 现象
+
+客户端只能选用 `auto`，选择其他模型一律失败。
+
+### 排查结果
+
+用脚本逐个调用 `/v1/models` 返回的全部 10 个 ID，结果如下：
+
+| 模型 ID | 修复前 | 错误信息 |
+| --- | --- | --- |
+| `mw-auto/auto` | ✅ OK | — |
+| `auto` | ✅ OK | — |
+| `moma-coding-auto/moma/coding-auto` | ✅ OK | — |
+| `moma/coding-auto` | ❌ 502 | `model provider 'moma' not registered in signing proxy` |
+| `moma-dsv4-1-flash-vip/dsv4.1-flash-vip` | ✅ OK | — |
+| `dsv4.1-flash-vip` | ❌ 400 | `auto model request must use model 'auto'` |
+| `moma-vip-dsv4-flash/moma-vip-dsv4-flash` | ✅ OK | — |
+| `moma-vip-dsv4-flash` | ❌ 400 | `auto model request must use model 'auto'` |
+| `moma-dsv4-flash-hn/dsv4-flash-hn` | ✅ OK | — |
+| `dsv4-flash-hn` | ❌ 400 | `auto model request must use model 'auto'` |
+
+**服务端本身是正常的**——带 provider 前缀的完整 ID 全部成功。失败的 4 个都是**裸模型名**。
+
+### 根因（两个独立缺陷）
+
+**根因一：裸模型名被丢给默认 provider**
+
+`split_model()` 对不含斜杠的名字一律返回 `("mw-auto", <名字>)`。
+但上游的 `mw-auto` 路由是**自动路由入口，只接受 `model="auto"`**，
+传其他值直接返回 400 `auto model request must use model 'auto'`。
+
+**根因二：模型 ID 本身含斜杠时被误拆**
+
+`moma-coding-auto` 这个服务商下的模型 ID 是 **`moma/coding-auto`**（名字自带斜杠）。
+`"moma/coding-auto".partition("/")` 得到 `provider="moma", model="coding-auto"`，
+而 `moma` 不是已注册 provider，上游返回 502。
+
+### 修复方案
+
+把 `split_model()` 改为**清单感知**（catalog-aware）：请求到来时先加载服务商清单，
+按优先级精确匹配，而不是盲目按斜杠切分。
+
+```
+1. 完整 ID 精确匹配        "provider/model" 与清单条目逐字比对
+2. 裸模型名匹配            "dsv4-flash-hn" → 反查所属 provider
+3. 已注册 provider 前缀透传 保留自定义 provider 的扩展能力
+4. 字符串切分（兼容回退）    providers=None 时保持原有行为
+```
+
+关键点：第 2 步用**整体比较**而非切分，因此 `moma/coding-auto` 能被正确识别为
+`moma-coding-auto` 服务商下的模型，而不是被拆成 provider `moma`。
+
+`providers` 参数为可选，缺省时退化为原行为，因此既有测试与调用方不受影响。
+
+### 修复后实测
+
+```
+[1] 逐个调用：成功 10，失败 0
+[2] 流式调用：全部模型正常（含 dsv4-flash-hn、moma/coding-auto 等）
+[3] 旧版 /v1/completions：正常
+[4] 客户端 ApiClient：全部模型返回 OK
+```
+
+客户端侧实测（`mobilework-client/docs/verify_all_models.py`）：
+
+```
+服务端返回 10 个 ID（完整 6，裸名 4）
+[1] 客户端指定各模型进行对话    成功 10/10
+[2] 各模型 + 流式              全部 OK
+[3] 各模型 + 多轮上下文         上下文生效
+[4] 各模型 + 长期记忆注入        注入 1 条，命中暗号=True
+```
+
+### 新增回归测试
+
+`tests/test_protocol.py` 新增 `test_split_model_catalog_aware()`（9 项断言），
+覆盖完整 ID、裸名反查、含斜杠模型名、auto 不变、无清单兼容回退等场景。
+协议测试由 56 项增至 65 项。
+
+---
+
+## 十四、GUI 增强（日志时间戳 / 行数上限 / 双击详情 / 右键复制）
+
+### 日志面板增强
+
+- **时间戳含日期**：日志行前缀由 `HH:MM:SS` 升级为 `YYYY-MM-DD HH:MM:SS`；
+- **行数上限 2000**：面板最多保留 2000 行，超出自动删除**最旧**行（`_trim_log_lines`）；
+- **事件队列容量上限 5000**：GUI 主线程忙碌时丢弃最旧事件（`Bus.MAX_QUEUE`），防止生产者阻塞与内存膨胀；
+- **双击查看完整详情**：双击日志正文任意行，弹出 `Toplevel` 窗口，显示该行完整内容 + 「复制内容」按钮。
+
+### 模型清单右键复制
+
+| 区域 | 右键菜单项 |
+| --- | --- |
+| 服务商汇总表 | 复制上游地址（IP）/ 服务商 ID / 默认模型 |
+| 模型明细表 | 复制模型 ID / 模型名称 / 所属服务商 / 整行（Tab 分隔） |
+| 模型名称一览 | 复制模型名称 / 复制全部模型名 |
+
+### 日志新增模型名
+
+服务端日志行携带**模型信息**（来自请求体 `model` 解析 + 上游路由结果）：
+
+```
+POST /v1/chat/completions model=mw-auto/auto → dsv4_910C (5208ms)
+```
+
+非流式请求在响应后追加上游真实路由模型（`model` 响应字段）；流式请求显示请求时解析的模型。
+
+---
+
+## 十五、并发能力评估
+
+完整报告见：`concurrency-report.md`（实测数据 + 分层分析 + 优化建议）。
+
+**结论速览**：
+- HTTP 层（ThreadingHTTPServer）：实测 100 并发 100% 成功，**延迟可用拐点 ≈ 20 并发**（p95 < 1s）；
+- 限制因素：Python GIL + 每请求一线程 + 每次 `discover_endpoint` 重复探测上游端口；
+- 真实对话：上游模型通道**会话级串行**，并发提升无吞吐收益，**建议业务并发 ≤ 8**；
+- 复现：`python bench_concurrency.py`（见报告第六节）。
+
+---
+
+## 十六、版本控制
+
+### 版本信息
+
+当前版本：**v1.1.0**（构建 2026-11-30，stage=stable）
+
+| 位置 | 显示方式 |
+| --- | --- |
+| 主界面标题栏 | 蓝色徽标 `v1.1.0`（**可点击**，弹出版本详情与变更历史） |
+| 窗口标题 | `MobileWork OpenAI 兼容服务 v1.1.0 —— 服务端` |
+| 启动日志 | `mobilework-openai-api v1.1.0（构建 2026-11-30）已启动` |
+| 自检输出 | `服务：mobilework-openai-api v1.1.0（构建 2026-11-30）` |
+| HTTP API | `GET /version` 返回完整版本信息 |
+
+### GET /version
+
+```json
+{
+  "server": "mobilework-openai-api",
+  "version": "1.1.0",
+  "full_version": "1.1.0",
+  "stage": "stable",
+  "build_date": "2026-11-30",
+  "history": [
+    {"version": "1.1.0", "date": "2026-11-30", "changes": "..."},
+    {"version": "1.0.0", "date": "2026-11-27", "changes": "..."}
+  ]
+}
+```
+
+### 版本管理方式
+
+- **单一版本来源**：`version.py` 中的 `__version__` / `BUILD_DATE` / `STAGE` / `HISTORY`；
+- 发布新版本只需修改 `version.py`：更新 `__version__` 并在 `HISTORY` 顶部追加变更记录；
+- `server.py` / `server_gui.py` / HTTP 端点全部从 `version.py` 读取，避免版本号散落；
+- `full_version()` 在 stage 为 dev/alpha/beta 时追加后缀（如 `1.2.0-dev`），stable 不加。
+
+> 本项目由 MobileWork AI 生成。
+> MobileWork AI生成

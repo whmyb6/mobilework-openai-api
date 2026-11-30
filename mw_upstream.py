@@ -1,0 +1,615 @@
+"""MobileWork 模型代理客户端（上游接入层）。
+
+从原 MCP 项目 `mobilework-llm-mcp/mobilework_client.py` 迁移并增强，
+保留其经实测验证的核心判断：
+
+1. MobileWork 客户端在 127.0.0.1 上提供 OpenAI 兼容代理；
+2. 端口不固定，从 %USERPROFILE%/.mobilework/model-proxy-port 动态读取；
+3. 模型路由为 POST /p/<providerId>/chat/completions（无 /v1）；
+4. 代理仅监听回环地址且不校验 apiKey；
+5. 推理模型在 reasoning 字段消耗 token，max_tokens 需给足；
+6. 判活以「能得到 HTTP 响应」为准（根路径返回 404，不能看状态码）。
+
+仅依赖标准库，便于零依赖部署。
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+from config import MOBILEWORK_HOME
+
+# ---------------------------------------------------------------------------
+# 路径常量
+# ---------------------------------------------------------------------------
+
+PORT_FILE: Path = MOBILEWORK_HOME / "model-proxy-port"
+PROVIDERS_FILE: Path = MOBILEWORK_HOME / "config" / "providers.jsonc"
+OFFICIAL_PROVIDERS_FILE: Path = MOBILEWORK_HOME / "official-providers.json"
+
+#: 端口探测失败时的候选回退列表
+FALLBACK_PORTS: tuple[int, ...] = (7820, 7821, 7822, 7823)
+
+#: 默认服务商与模型（由 mw-auto 自动路由）
+DEFAULT_PROVIDER = "mw-auto"
+DEFAULT_MODEL = "auto"
+
+
+# ---------------------------------------------------------------------------
+# 异常体系
+# ---------------------------------------------------------------------------
+
+
+class UpstreamError(RuntimeError):
+    """上游调用相关错误基类。携带可映射为 OpenAI 错误对象的信息。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 502,
+        error_type: str = "upstream_error",
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.error_type = error_type
+        self.code = code
+
+
+class ClientNotRunningError(UpstreamError):
+    """未检测到 MobileWork 客户端或其模型代理未启动。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, http_status=503, error_type="service_unavailable",
+                         code="client_not_running")
+
+
+class ModelCallError(UpstreamError):
+    """上游模型请求失败（已拿到 HTTP 响应但非 2xx，或响应畸形）。"""
+
+
+# ---------------------------------------------------------------------------
+# 数据结构
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """一个模型的元信息（来自 providers.jsonc）。"""
+
+    model_id: str
+    display_name: str = ""
+    context: int = 0
+    input_limit: int = 0
+    output_limit: int = 0
+    input_modalities: tuple[str, ...] = ("text",)
+    reasoning: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.display_name or self.model_id
+
+
+@dataclass(frozen=True)
+class Provider:
+    """一个模型服务商（对应 /p/<id>/ 路由前缀）。"""
+
+    provider_id: str
+    display_name: str
+    models: tuple[str, ...]
+    #: 模型的完整元信息（按 models 顺序对应）
+    model_infos: tuple[ModelInfo, ...] = ()
+    #: 上游 baseURL（来自配置）
+    base_url: str = ""
+
+    @property
+    def default_model(self) -> str:
+        return self.models[0] if self.models else DEFAULT_MODEL
+
+    @property
+    def info_map(self) -> dict[str, ModelInfo]:
+        return {i.model_id: i for i in self.model_infos}
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """探测到的上游端点。"""
+
+    port: int
+    base_url: str
+    source: str  # port-file / env / fallback / explicit
+
+    def url_for(self, provider_id: str) -> str:
+        return f"{self.base_url}/p/{provider_id}/chat/completions"
+
+
+# ---------------------------------------------------------------------------
+# JSONC 解析（剥离注释，保留字符串内的 //）
+# ---------------------------------------------------------------------------
+
+
+def strip_jsonc(text: str) -> str:
+    """剥离 JSONC 的 // 与 /* */ 注释。
+
+    使用 in_str + escape 双状态，避免把字符串内的 "http://..." 误删。
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+
+        # 行注释
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+
+        # 块注释
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 端口与配置发现
+# ---------------------------------------------------------------------------
+
+
+def _read_port_file() -> int | None:
+    try:
+        raw = PORT_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(raw) if raw.isdigit() else None
+
+
+def probe_port(port: int, timeout: float = 2.0) -> bool:
+    """探测端口是否有 HTTP 服务在监听。
+
+    代理根路径对 GET 返回 404，因此以「能拿到 HTTP 响应」为存活判据，
+    只要不是连接被拒即视为存活。
+    """
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/", method="GET")
+    try:
+        urllib.request.urlopen(req, timeout=timeout)
+        return True
+    except urllib.error.HTTPError:
+        return True  # 有响应即存活（404 也算）
+    except (urllib.error.URLError, socket.timeout, OSError):
+        return False
+
+
+def discover_endpoint(
+    *,
+    explicit_port: int | None = None,
+    strict: bool = True,
+) -> Endpoint:
+    """按 4 级回退发现上游端点。
+
+    explicit → 端口文件 → 候选扫描 → 默认。
+    strict=True 时若全部失败抛 ClientNotRunningError。
+    """
+    if explicit_port:
+        if probe_port(explicit_port) or not strict:
+            return Endpoint(explicit_port, f"http://127.0.0.1:{explicit_port}", "explicit")
+
+    file_port = _read_port_file()
+    if file_port and probe_port(file_port):
+        return Endpoint(file_port, f"http://127.0.0.1:{file_port}", "port-file")
+
+    for port in FALLBACK_PORTS:
+        if probe_port(port):
+            return Endpoint(port, f"http://127.0.0.1:{port}", "fallback")
+
+    if not strict:
+        port = explicit_port or file_port or FALLBACK_PORTS[0]
+        return Endpoint(port, f"http://127.0.0.1:{port}", "assumed")
+
+    raise ClientNotRunningError(
+        "未检测到 MobileWork 模型代理：请确认 MobileWork 客户端已启动、已登录，"
+        "且至少打开过一个会话（模型通道随会话启动）。"
+    )
+
+
+def _parse_model_infos(raw_models: Any) -> tuple[list[str], list[ModelInfo]]:
+    """解析 provider 下的 models 字段。
+
+    兼容两种写法：
+        "models": {"id": {...}}      （opencode 配置格式，实测格式）
+        "models": [{"id": ...}, ...] （数组格式）
+        "models": ["id", ...]        （纯字符串数组）
+    """
+    ids: list[str] = []
+    infos: list[ModelInfo] = []
+
+    if isinstance(raw_models, dict):
+        for mid, spec in raw_models.items():
+            if not isinstance(mid, str) or not mid:
+                continue
+            spec = spec if isinstance(spec, dict) else {}
+            limit = spec.get("limit") if isinstance(spec.get("limit"), dict) else {}
+            modalities = (spec.get("modalities")
+                          if isinstance(spec.get("modalities"), dict) else {})
+            inputs = modalities.get("input")
+            if not isinstance(inputs, list) or not inputs:
+                inputs = ["text"]
+            ids.append(mid)
+            infos.append(ModelInfo(
+                model_id=mid,
+                display_name=str(spec.get("name") or ""),
+                context=int(limit.get("context") or 0),
+                input_limit=int(limit.get("input") or 0),
+                output_limit=int(limit.get("output") or 0),
+                input_modalities=tuple(str(x) for x in inputs),
+                reasoning=bool(spec.get("reasoning")),
+            ))
+        return ids, infos
+
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if isinstance(item, str) and item:
+                ids.append(item)
+                infos.append(ModelInfo(model_id=item))
+            elif isinstance(item, dict) and isinstance(item.get("id"), str):
+                mid = item["id"]
+                limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+                ids.append(mid)
+                infos.append(ModelInfo(
+                    model_id=mid,
+                    display_name=str(item.get("name") or ""),
+                    context=int(limit.get("context") or 0),
+                    input_limit=int(limit.get("input") or 0),
+                    output_limit=int(limit.get("output") or 0),
+                ))
+    return ids, infos
+
+
+def load_providers() -> list[Provider]:
+    """从 providers.jsonc 读取服务商；失败时回退内置清单。
+
+    兼容 opencode 配置格式（顶层键为 "provider"）与旧的 "providers" 数组格式。
+    """
+    fallback = [
+        Provider(DEFAULT_PROVIDER, "智能推荐", (DEFAULT_MODEL,),
+                 (ModelInfo(DEFAULT_MODEL, "自动"),)),
+    ]
+    try:
+        text = strip_jsonc(PROVIDERS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(text)
+    except (OSError, json.JSONDecodeError):
+        return fallback
+
+    providers: list[Provider] = []
+
+    # 格式一：opencode 配置 { "provider": { "<id>": {...} } }
+    block = data.get("provider") if isinstance(data, dict) else None
+    if isinstance(block, dict):
+        for pid, spec in block.items():
+            if not isinstance(pid, str) or not pid or not isinstance(spec, dict):
+                continue
+            options = spec.get("options") if isinstance(spec.get("options"), dict) else {}
+            ids, infos = _parse_model_infos(spec.get("models") or {})
+            providers.append(Provider(
+                pid,
+                str(spec.get("name") or pid),
+                tuple(ids),
+                tuple(infos),
+                str(options.get("baseURL") or ""),
+            ))
+
+    # 格式二：{ "providers": [ {...}, ... ] }
+    raw_list = data.get("providers") if isinstance(data, dict) else None
+    if not providers and isinstance(raw_list, list):
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("id") or item.get("providerId") or item.get("name")
+            if not isinstance(pid, str) or not pid:
+                continue
+            options = item.get("options") if isinstance(item.get("options"), dict) else {}
+            ids, infos = _parse_model_infos(item.get("models") or [])
+            providers.append(Provider(
+                pid,
+                str(item.get("name") or item.get("displayName") or pid),
+                tuple(ids),
+                tuple(infos),
+                str(options.get("baseURL") or ""),
+            ))
+
+    # 保证 mw-auto 始终在列且排首位
+    if not any(p.provider_id == DEFAULT_PROVIDER for p in providers):
+        providers.insert(0, Provider(DEFAULT_PROVIDER, "智能推荐", (DEFAULT_MODEL,),
+                                     (ModelInfo(DEFAULT_MODEL, "自动"),)))
+    return providers or fallback
+
+
+def load_official_provider_ids() -> list[str]:
+    """读取官方可用服务商 id 清单。"""
+    try:
+        data = json.loads(OFFICIAL_PROVIDERS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, str)]
+    if isinstance(data, dict):
+        ids = data.get("providers") or data.get("ids") or []
+        if isinstance(ids, list):
+            return [x for x in ids if isinstance(x, str)]
+    return []
+
+
+def resolve_provider_model(
+    providers: list[Provider],
+    provider_id: str | None,
+    model: str | None,
+) -> tuple[str, str]:
+    """解析 provider / model，缺省时回退到 mw-auto + 该 provider 默认模型。"""
+    if not provider_id:
+        provider_id = DEFAULT_PROVIDER
+    target = next((p for p in providers if p.provider_id == provider_id), None)
+    if target is None and provider_id != DEFAULT_PROVIDER:
+        # 未在清单中：仍透传，交给上游判定（可能是自定义 provider）
+        return provider_id, model or DEFAULT_MODEL
+    if target is None:
+        return DEFAULT_PROVIDER, model or DEFAULT_MODEL
+    return provider_id, model or target.default_model
+
+
+# ---------------------------------------------------------------------------
+# 请求构造与 HTTP 调用
+# ---------------------------------------------------------------------------
+
+
+def _build_request(url: str, payload: dict[str, Any], timeout: float) -> urllib.request.Request:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json, text/event-stream",
+            # 代理不校验该值，保留以兼容（占位）
+            "Authorization": "Bearer mobilework-local",
+            "User-Agent": "mobilework-openai-api/1.0",
+        },
+    )
+
+
+def _http_error_to_upstream(exc: urllib.error.HTTPError) -> ModelCallError:
+    """把上游 HTTP 错误映射为带语义的异常。"""
+    detail = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            err = obj.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("code") or "")
+            elif isinstance(err, str):
+                detail = err
+            if not detail and obj.get("message"):
+                detail = str(obj["message"])
+    except Exception:  # noqa: BLE001
+        detail = ""
+
+    code = f"upstream_http_{exc.code}"
+    message = detail or exc.reason or "上游返回错误"
+    # 401/403 语义：登录态失效
+    if exc.code in (401, 403):
+        return ModelCallError(
+            f"上游鉴权失败（{exc.code}）：{message}。"
+            "请在 MobileWork 客户端重新登录后重试。",
+            http_status=401, error_type="authentication_error", code=code,
+        )
+    if exc.code == 404:
+        return ModelCallError(
+            f"上游路径不存在（404）：{message}。请确认 provider/model 是否正确。",
+            http_status=404, error_type="invalid_request_error", code=code,
+        )
+    if exc.code == 429:
+        return ModelCallError(
+            f"上游限流（429）：{message}", http_status=429,
+            error_type="rate_limit_error", code=code,
+        )
+    return ModelCallError(
+        f"上游错误（{exc.code}）：{message}",
+        http_status=502, error_type="upstream_error", code=code,
+    )
+
+
+def chat(
+    payload: dict[str, Any],
+    *,
+    provider_id: str,
+    timeout: float,
+    endpoint: Endpoint | None = None,
+) -> dict[str, Any]:
+    """非流式调用上游，返回归一化后的结果字典。
+
+    返回：{"content","reasoning","tool_calls","finish","model","usage","raw"}
+    """
+    ep = endpoint or discover_endpoint()
+    url = ep.url_for(provider_id)
+    req = _build_request(url, payload, timeout)
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise _http_error_to_upstream(exc) from exc
+    except (urllib.error.URLError, socket.timeout, OSError) as exc:
+        raise ClientNotRunningError(f"无法连接上游模型代理：{exc}") from exc
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ModelCallError(
+            f"上游返回非 JSON 内容（可能代理异常）：{raw[:200]!r}",
+            error_type="upstream_error", code="malformed_response",
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ModelCallError("上游响应不是 JSON 对象", code="malformed_response")
+
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ModelCallError(
+            "上游响应缺少 choices（模型未返回结果）", code="empty_choices"
+        )
+
+    choice0 = choices[0] if isinstance(choices[0], dict) else {}
+    message = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+    content = message.get("content")
+    reasoning = message.get("reasoning")
+    tool_calls = message.get("tool_calls")
+
+    return {
+        "content": content if isinstance(content, str) else ("" if content is None else str(content)),
+        "reasoning": reasoning if isinstance(reasoning, str) else None,
+        "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
+        "finish": choice0.get("finish_reason") or "stop",
+        "model": data.get("model") or payload.get("model") or "",
+        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else {},
+        "raw": data,
+    }
+
+
+def stream_chat(
+    payload: dict[str, Any],
+    *,
+    provider_id: str,
+    timeout: float,
+    endpoint: Endpoint | None = None,
+) -> Iterator[dict[str, Any]]:
+    """流式调用上游，逐块产出增量事件。
+
+    产出事件类型：
+        {"type":"role","role":"assistant"}
+        {"type":"reasoning","text":...}
+        {"type":"content","text":...}
+        {"type":"tool_calls","delta":[...]}
+        {"type":"usage","usage":{...}}
+        {"type":"done","finish":...}
+    """
+    ep = endpoint or discover_endpoint()
+    url = ep.url_for(provider_id)
+    req = _build_request(url, {**payload, "stream": True}, timeout)
+
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise _http_error_to_upstream(exc) from exc
+    except (urllib.error.URLError, socket.timeout, OSError) as exc:
+        raise ClientNotRunningError(f"无法连接上游模型代理：{exc}") from exc
+
+    finish_reason: str | None = None
+    try:
+        for raw_line in resp:
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[len("data:"):].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue  # 截断或半截 JSON，跳过
+            if not isinstance(chunk, dict):
+                continue
+            if isinstance(chunk.get("usage"), dict):
+                yield {"type": "usage", "usage": chunk["usage"]}
+            for choice in chunk.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta") or {}
+                if not isinstance(delta, dict):
+                    continue
+                if delta.get("role"):
+                    yield {"type": "role", "role": delta["role"]}
+                if delta.get("reasoning"):
+                    yield {"type": "reasoning", "text": delta["reasoning"]}
+                if delta.get("content"):
+                    yield {"type": "content", "text": delta["content"]}
+                if delta.get("tool_calls"):
+                    yield {"type": "tool_calls", "delta": delta["tool_calls"]}
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+    finally:
+        resp.close()
+
+    yield {"type": "done", "finish": finish_reason or "stop"}
+
+
+def health(*, timeout: float = 30.0) -> dict[str, Any]:
+    """健康检查：探测端口并发一次最小请求验证模型通道。"""
+    info: dict[str, Any] = {"ok": False, "endpoint": None, "providers": []}
+    try:
+        ep = discover_endpoint()
+    except ClientNotRunningError as exc:
+        info["error"] = str(exc)
+        return info
+
+    info["endpoint"] = {"port": ep.port, "baseUrl": ep.base_url, "source": ep.source}
+    providers = load_providers()
+    info["providers"] = [
+        {"providerId": p.provider_id, "name": p.display_name, "models": list(p.models)}
+        for p in providers
+    ]
+
+    probe = providers[0] if providers else None
+    if probe:
+        try:
+            res = chat(
+                {
+                    "model": probe.default_model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 64,
+                },
+                provider_id=probe.provider_id,
+                timeout=timeout,
+                endpoint=ep,
+            )
+            info["ok"] = True
+            info["probeProvider"] = probe.provider_id
+            info["probeRoutedModel"] = res.get("model")
+        except UpstreamError as exc:
+            info["error"] = str(exc)
+    return info
