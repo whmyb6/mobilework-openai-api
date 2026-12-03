@@ -45,6 +45,9 @@ SERVER_FULL_VERSION = full_version()
 #: 全局配置（main 中覆盖）
 SETTINGS = Settings()
 
+#: MobileWork 看护实例（start_watchdog 创建，stop_watchdog 销毁）
+_WATCHER: Any = None
+
 #: 日志回调（GUI 可注入以接管日志输出；None 时写 stderr）
 LOG_SINK: Any = None
 #: 注入的 sink 是否支持第三个 detail 参数（旧版 sink 只有 2 个参数）
@@ -953,6 +956,52 @@ def print_banner(settings: Settings) -> None:
     log(f"  健康检查  : GET  http://{settings.host}:{settings.port}/health")
 
 
+# ---------------------------------------------------------------------------
+# MobileWork 看护（自动拉起退出/失联的客户端）
+# ---------------------------------------------------------------------------
+
+
+def start_watchdog(settings: Settings) -> object:
+    """启动看护线程（可按配置显式关闭）。
+
+    :returns: watcher 实例或 None（关闭/不可用时）
+    """
+    global _WATCHER  # noqa: PLW0603
+    if _WATCHER is not None:
+        return _WATCHER
+    try:
+        import watchdog as wd
+
+        watcher = wd.MobileWorkWatcher(
+            watch=settings.watch_mobilework,
+            exe_path=settings.mobilework_exe,
+            interval=settings.watch_interval,
+            cooldown=settings.watch_cooldown,
+            ports=getattr(settings, "upstream_port", None) and (settings.upstream_port,)
+            or wd.WATCH_FALLBACK_PORTS,
+            on_log=lambda level, msg: log(f"看护: {msg}", level=level),
+        )
+        watcher.start()
+        _WATCHER = watcher
+        return watcher
+    except Exception as exc:  # noqa: BLE001
+        log(f"看护启动失败（不影响服务运行）：{type(exc).__name__}: {exc}")
+        return None
+
+
+def stop_watchdog() -> None:
+    """停止看护线程（幂等）。"""
+    global _WATCHER  # noqa: PLW0603
+    watcher = _WATCHER
+    _WATCHER = None
+    if watcher is not None:
+        try:
+            watcher.stop()
+            log("看护线程已停止。")
+        except Exception as exc:  # noqa: BLE001
+            log(f"停止看护线程异常：{type(exc).__name__}: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -970,11 +1019,13 @@ def main(argv: list[str] | None = None) -> int:
 
     httpd = Server((SETTINGS.host, SETTINGS.port), Handler)
     print_banner(SETTINGS)
+    start_watchdog(SETTINGS)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         log("已停止。")
     finally:
+        stop_watchdog()
         httpd.server_close()
     return 0
 

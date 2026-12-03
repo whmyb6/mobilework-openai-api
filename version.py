@@ -11,10 +11,10 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 #: 构建/发布日期（每次发布时更新）
-BUILD_DATE = "2026-11-30"
+BUILD_DATE = "2026-12-03"
 
 #: 版本阶段：dev（开发）/ alpha / beta / stable
 STAGE = "stable"
@@ -25,6 +25,18 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.4.0",
+        "date": "2026-12-03",
+        "changes": (
+            "新增 MobileWork 进程看护（watchdog）：周期探测上游代理端口"
+            "（默认 7820 候选组），端口不可达且 MobileWork.exe 进程不存在时自动拉起"
+            "客户端并等待端口就绪；带冷却防抖与优雅降级（路径缺失/启动失败仅告警）；"
+            "新增看护配置项：MW_WATCH_MOBILEWORK（默认开）、MOBILEWORK_EXE、"
+            "MW_WATCH_INTERVAL、MW_WATCH_COOLDOWN；server.py 与 GUI 生命周期均接入看护；"
+            "新增 test_watchdog.py 覆盖三类场景。"
+        ),
+    },
     {
         "version": "1.3.0",
         "date": "2026-11-30",

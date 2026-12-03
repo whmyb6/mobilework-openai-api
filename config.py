@@ -3,7 +3,8 @@
 设计原则：
 1. 默认只绑定回环地址，避免误暴露；
 2. 密钥、超时、并发等均可通过环境变量覆盖，便于容器化部署；
-3. 不做任何隐式网络行为，配置错误在启动时即以清晰信息暴露。
+3. 不做任何隐式网络行为，配置错误在启动时即以清晰信息暴露；
+4. 看护（watchdog）默认开启：上游 MobileWork 退出且进程不存在时自动拉起。
 """
 
 from __future__ import annotations
@@ -89,6 +90,26 @@ class Settings:
         default_factory=lambda: _env_int("MW_UPSTREAM_RETRIES", 1, minimum=0)
     )
 
+    # -- 看护（自动拉起 MobileWork 客户端）---------------------------------
+    #: 是否启用看护：上游端口不可达且 MobileWork.exe 不存在时自动拉起
+    watch_mobilework: bool = field(
+        default_factory=lambda: _env_bool("MW_WATCH_MOBILEWORK", True)
+    )
+    #: MobileWork.exe 绝对路径（不存在时看护只告警不拉起）
+    mobilework_exe: str = field(
+        default_factory=lambda: os.environ.get(
+            "MOBILEWORK_EXE", r"D:\Program Files\MobileWork\MobileWork.exe"
+        ).strip()
+    )
+    #: 看护探测间隔（秒）
+    watch_interval: float = field(
+        default_factory=lambda: _env_float("MW_WATCH_INTERVAL", 10.0, minimum=1.0)
+    )
+    #: 拉起重试冷却（秒）：一次拉起后，该时间内不重复拉起
+    watch_cooldown: float = field(
+        default_factory=lambda: _env_float("MW_WATCH_COOLDOWN", 60.0, minimum=5.0)
+    )
+
     # -- 服务行为 ----------------------------------------------------------
     #: 单次请求体上限（字节），防止超大输入打爆内存
     max_body_bytes: int = field(
@@ -118,6 +139,10 @@ class Settings:
             f"上游超时      : {self.upstream_timeout:g}s",
             f"上游端口      : {'自动发现' if self.upstream_port is None else self.upstream_port}",
             f"上游重试      : {self.upstream_retries}",
+            f"看护 MobileWork: {'开启' if self.watch_mobilework else '关闭'}"
+            + ("" if self.watch_mobilework else "（不改行为）"),
+            f"看护间隔/冷却 : {self.watch_interval:g}s / {self.watch_cooldown:g}s",
+            f"看护 exe      : {self.mobilework_exe}",
             f"请求体上限    : {self.max_body_bytes // 1024} KB",
             f"max_tokens 上限: {self.max_tokens_ceiling}",
         ]

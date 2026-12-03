@@ -1002,6 +1002,7 @@ class ServerGui:
             self.root.after(0, lambda: self.state_var.set("服务：启动失败"))
             return
         srv.print_banner(srv.SETTINGS)
+        srv.start_watchdog(srv.SETTINGS)
         host, port = srv.SETTINGS.host, srv.SETTINGS.port
         self.root.after(0, lambda: self.state_var.set(f"服务：运行中 {host}:{port}"))
         self.root.after(0, lambda: self.addr_var.set(
@@ -1033,6 +1034,7 @@ class ServerGui:
 
     def _stop_worker(self) -> None:
         try:
+            srv.stop_watchdog()
             self.httpd.shutdown()
             self.httpd.server_close()
             srv.log("服务已停止。")
@@ -1299,6 +1301,7 @@ class ServerGui:
         """托盘「退出服务」：真正退出进程（先停服务，再销毁窗口与托盘）。"""
         self.bus.push("ui", "用户从托盘选择「退出服务」，正在退出…")
         try:
+            srv.stop_watchdog()
             if self.httpd and self.running:
                 self.httpd.shutdown()
                 self.httpd.server_close()
