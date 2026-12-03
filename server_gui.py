@@ -269,6 +269,8 @@ class ServerGui:
                    command=lambda: self._copy_address("chat")).pack(side="left", padx=4)
         ttk.Button(bar, text="清空日志", command=self.on_clear_log).pack(side="left", padx=4)
         ttk.Button(bar, text="保存日志", command=self.on_save_log).pack(side="left", padx=6)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(bar, text="⚙ 设置", command=self.on_settings).pack(side="left", padx=4)
 
         # 地址提示：左键直接复制对话补全地址，右键弹出菜单复制其它地址
         self.addr_var = tk.StringVar(value="")
@@ -366,6 +368,209 @@ class ServerGui:
                         command=lambda: self._copy_text(json.dumps(
                             info, ensure_ascii=False, indent=2)))
         btn.pack(anchor="e", padx=14, pady=(0, 10))
+
+    # ------------------------------------------------------------------
+    # 设置面板（持久化到 settings.json）
+    # ------------------------------------------------------------------
+
+    def on_settings(self) -> None:
+        """打开「设置」对话框：编辑 MobileWork.exe 路径与看护参数。"""
+        import config as cfg
+
+        tk = self.tk
+        top = tk.Toplevel(self.root)
+        top.title("设置")
+        top.geometry("720x440")
+        top.minsize(640, 400)
+        top.configure(bg="#1e1e24")
+        top.transient(self.root)
+        self._top_windows.add(top)
+        top.protocol("WM_DELETE_WINDOW", lambda: self._close_top(top))
+
+        # 当前生效值（含环境变量/文件/默认）
+        cur = srv.SETTINGS
+        exe_var = tk.StringVar(value=cur.mobilework_exe)
+        watch_var = tk.BooleanVar(value=cur.watch_mobilework)
+        interval_var = tk.StringVar(value=f"{cur.watch_interval:g}")
+        cooldown_var = tk.StringVar(value=f"{cur.watch_cooldown:g}")
+
+        pad = {"padx": 16}
+
+        head = tk.Label(top, text=" 服务设置", bg="#1e1e24", fg="#ffffff",
+                        font=("Microsoft YaHei UI", 13, "bold"), anchor="w")
+        head.pack(fill="x", pady=(12, 2))
+        path_hint = tk.Label(
+            top, text=f"配置文件：{cfg.config_path()}",
+            bg="#1e1e24", fg="#8b98a9", font=("Consolas", 9), anchor="w")
+        path_hint.pack(fill="x", **pad, pady=(0, 10))
+
+        # ---- MobileWork.exe 路径 ----
+        tk.Label(top, text="MobileWork 客户端路径（MOBILEWORK_EXE）", bg="#1e1e24",
+                 fg="#9fd3ff", font=("Microsoft YaHei UI", 10, "bold"),
+                 anchor="w").pack(fill="x", **pad, pady=(4, 2))
+        row = tk.Frame(top, bg="#1e1e24")
+        row.pack(fill="x", **pad)
+        ent = tk.Entry(row, textvariable=exe_var, bg="#14141a", fg="#e6e6e6",
+                       insertbackground="#e6e6e6", relief="flat",
+                       font=("Consolas", 10))
+        ent.pack(side="left", fill="x", expand=True, ipady=5)
+        tk.Button(row, text="浏览…", bg="#252530", fg="#9fd3ff", relief="flat",
+                  activebackground="#30303a", font=("Microsoft YaHei UI", 9),
+                  command=lambda: self._browse_exe(top, exe_var)).pack(
+                      side="left", padx=(6, 0))
+        tk.Button(row, text="测试", bg="#252530", fg="#9fd3ff", relief="flat",
+                  activebackground="#30303a", font=("Microsoft YaHei UI", 9),
+                  command=lambda: self._test_exe(exe_var)).pack(
+                      side="left", padx=(6, 0))
+        exe_status = tk.Label(top, text="", bg="#1e1e24", fg="#8b98a9",
+                              font=("Microsoft YaHei UI", 9), anchor="w")
+        exe_status.pack(fill="x", **pad, pady=(2, 0))
+
+        def _refresh_exe_status(*_a) -> None:
+            p = exe_var.get().strip()
+            if not p:
+                exe_status.configure(text="⚠ 路径为空，看护将无法自动拉起。", fg="#e0a33a")
+            elif os.path.exists(p):
+                exe_status.configure(text="✓ 路径存在。", fg="#4ec9a0")
+            else:
+                exe_status.configure(text="⚠ 该路径不存在，看护只会告警、不会拉起。",
+                                     fg="#f26b5e")
+        exe_var.trace_add("write", _refresh_exe_status)
+        _refresh_exe_status()
+
+        # ---- 看护开关 ----
+        tk.Label(top, text="看护（MobileWork 退出时自动拉起）", bg="#1e1e24",
+                 fg="#9fd3ff", font=("Microsoft YaHei UI", 10, "bold"),
+                 anchor="w").pack(fill="x", **pad, pady=(14, 2))
+        chk = tk.Checkbutton(top, text="启用看护", variable=watch_var,
+                             bg="#1e1e24", fg="#e6e6e6", selectcolor="#252530",
+                             activebackground="#1e1e24", activeforeground="#ffffff",
+                             font=("Microsoft YaHei UI", 10), anchor="w",
+                             highlightthickness=0)
+        chk.pack(fill="x", **pad)
+
+        grid = tk.Frame(top, bg="#1e1e24")
+        grid.pack(fill="x", **pad, pady=(6, 0))
+        tk.Label(grid, text="探测间隔（秒）", bg="#1e1e24", fg="#c8c8c8",
+                 font=("Microsoft YaHei UI", 9)).grid(row=0, column=0, sticky="w")
+        tk.Entry(grid, textvariable=interval_var, width=10, bg="#14141a",
+                 fg="#e6e6e6", insertbackground="#e6e6e6", relief="flat",
+                 font=("Consolas", 10)).grid(row=0, column=1, padx=(8, 24), ipady=3)
+        tk.Label(grid, text="拉起冷却（秒）", bg="#1e1e24", fg="#c8c8c8",
+                 font=("Microsoft YaHei UI", 9)).grid(row=0, column=2, sticky="w")
+        tk.Entry(grid, textvariable=cooldown_var, width=10, bg="#14141a",
+                 fg="#e6e6e6", insertbackground="#e6e6e6", relief="flat",
+                 font=("Consolas", 10)).grid(row=0, column=3, padx=(8, 0), ipady=3)
+
+        # ---- 底部提示 + 按钮 ----
+        tip = tk.Label(top, text="保存后写入配置文件；重启服务后新配置生效。",
+                       bg="#1e1e24", fg="#8b98a9",
+                       font=("Microsoft YaHei UI", 9), anchor="w")
+        tip.pack(fill="x", **pad, pady=(16, 0))
+
+        btns = tk.Frame(top, bg="#1e1e24")
+        btns.pack(fill="x", **pad, pady=(10, 14))
+        tk.Button(btns, text="保存并重启服务", bg="#2d5a3d", fg="#e8fff0",
+                  relief="flat", activebackground="#356b49",
+                  font=("Microsoft YaHei UI", 10, "bold"),
+                  command=lambda: self._save_settings(
+                      top, exe_var, watch_var, interval_var, cooldown_var,
+                      restart=True)).pack(side="left")
+        tk.Button(btns, text="仅保存", bg="#252530", fg="#9fd3ff",
+                  relief="flat", activebackground="#30303a",
+                  font=("Microsoft YaHei UI", 10),
+                  command=lambda: self._save_settings(
+                      top, exe_var, watch_var, interval_var, cooldown_var,
+                      restart=False)).pack(side="left", padx=8)
+        tk.Button(btns, text="取消", bg="#252530", fg="#e6e6e6",
+                  relief="flat", activebackground="#30303a",
+                  font=("Microsoft YaHei UI", 10),
+                  command=lambda: self._close_top(top)).pack(side="right")
+
+    def _browse_exe(self, parent, var) -> None:
+        """文件选择对话框，定位 MobileWork.exe。"""
+        from tkinter import filedialog
+        initial = os.path.dirname(var.get().strip()) or "D:/Program Files/MobileWork"
+        path = filedialog.askopenfilename(
+            parent=parent, title="选择 MobileWork.exe",
+            initialdir=initial if os.path.isdir(initial) else None,
+            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")])
+        if path:
+            var.set(os.path.normpath(path))
+
+    def _test_exe(self, var) -> None:
+        """测试给定路径是否存在且可执行。"""
+        p = var.get().strip()
+        if not p:
+            self.bus.push("warn", "路径为空，无法测试。")
+            return
+        if not os.path.exists(p):
+            self.bus.push("error", f"路径不存在：{p}")
+            return
+        if not os.path.isfile(p):
+            self.bus.push("error", f"不是文件：{p}")
+            return
+        self.bus.push("ok", f"路径有效：{p}")
+
+    def _save_settings(self, top, exe_var, watch_var,
+                       interval_var, cooldown_var, *, restart: bool) -> None:
+        """校验并写入 settings.json，可选重启服务使其生效。"""
+        import config as cfg
+
+        exe = exe_var.get().strip()
+        if not exe:
+            self.bus.push("error", "MobileWork 路径不能为空，未保存。")
+            return
+        try:
+            interval = float(interval_var.get().strip())
+            cooldown = float(cooldown_var.get().strip())
+        except ValueError:
+            self.bus.push("error", "间隔/冷却必须是数字，未保存。")
+            return
+        if interval < 1:
+            self.bus.push("error", "探测间隔须 ≥ 1 秒，未保存。")
+            return
+        if cooldown < 5:
+            self.bus.push("error", "拉起冷却须 ≥ 5 秒，未保存。")
+            return
+
+        try:
+            path = cfg.save_config_file({
+                "mobilework_exe": exe,
+                "watch_mobilework": bool(watch_var.get()),
+                "watch_interval": interval,
+                "watch_cooldown": cooldown,
+            })
+        except OSError as exc:
+            self.bus.push("error", f"写入配置失败：{exc}")
+            return
+
+        self.bus.push("ok", f"设置已保存到 {path}")
+        if os.path.exists(exe):
+            self.bus.push("info", f"看护客户端路径：{exe}")
+        else:
+            self.bus.push("warn", f"注意：路径不存在（{exe}），看护只告警不拉起。")
+        self._close_top(top)
+
+        if restart:
+            self.bus.push("ui", "正在重启服务以应用新设置…")
+            self._restart_service()
+
+    def _restart_service(self) -> None:
+        """停止（若在运行）后重新启动服务，使新配置生效。"""
+        def _worker() -> None:
+            try:
+                if self.httpd and self.running:
+                    srv.stop_watchdog()
+                    self.httpd.shutdown()
+                    self.httpd.server_close()
+                self.running = False
+            except Exception as exc:  # noqa: BLE001
+                self.bus.push("error", f"重启停服异常：{exc}")
+            # 稍等端口释放后按新配置重建
+            time.sleep(0.5)
+            self.root.after(0, self.on_start)
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ------------------------------------------------------------------
     # 模型清单面板

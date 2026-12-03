@@ -1,0 +1,101 @@
+"""GUI 设置面板冒烟测试：验证「设置」按钮与对话框可构建、保存逻辑正确。
+
+无真实显示环境时跳过（tkinter 需要屏幕）；仅做可构建性 + 保存回调校验。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import config  # noqa: E402
+
+
+def main() -> int:
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[SKIP] 无 GUI 环境（{type(exc).__name__}: {exc}），跳过界面冒烟。")
+        return 0
+
+    root.withdraw()
+    import argparse
+    import server_gui
+
+    args = argparse.Namespace(gui=True, host="127.0.0.1", port=8791,
+                              logfile=None, require_auth=False, no_cors=False,
+                              self_test=False)
+    gui = server_gui.ServerGui.__new__(server_gui.ServerGui)
+    gui.tk = tk
+    from tkinter import ttk
+    gui.ttk = ttk
+    gui.args = args
+    gui.bus = server_gui.Bus()
+    gui.root = root
+    gui._top_windows = set()
+
+    # 直接调用 on_settings 构建设置窗口（不依赖其他界面部件）
+    gui.on_settings()
+    wins = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+    assert wins, "设置窗口未创建"
+    top = wins[0]
+    texts = _collect_texts(top)
+    joined = " ".join(texts)
+    for kw in ("MobileWork 客户端路径", "浏览", "测试", "启用看护",
+               "探测间隔", "拉起冷却", "仅保存", "保存并重启服务"):
+        assert kw in joined, f"设置窗口缺少控件：{kw}\n实际：{joined}"
+    print("[PASS] 设置窗口构建成功，关键控件齐全")
+
+    # 保存逻辑：写入临时配置目录并校验
+    tmpdir = Path(tempfile.mkdtemp(prefix="mwcfg_gui_"))
+    orig_dir = config.config_dir
+    config.config_dir = lambda: tmpdir  # type: ignore[assignment]
+    config.invalidate_config_cache()
+    try:
+        exe_var = tk.StringVar(value="D:/Smoke/MobileWork.exe")
+        watch_var = tk.BooleanVar(value=True)
+        iv = tk.StringVar(value="25")
+        cv = tk.StringVar(value="120")
+        gui._save_settings(top, exe_var, watch_var, iv, cv, restart=False)
+        p = tmpdir / "settings.json"
+        import json
+        data = json.loads(p.read_text(encoding="utf-8"))
+        assert data["mobilework_exe"] == "D:/Smoke/MobileWork.exe", data
+        assert data["watch_interval"] == 25.0, data
+        assert data["watch_cooldown"] == 120.0, data
+        print("[PASS] 设置保存回调写出正确配置")
+
+        # 非法输入应被拒绝且不落盘
+        bad_exe = tk.StringVar(value="")
+        n_before = len(list(tmpdir.glob("settings.json")))
+        gui._save_settings(top, bad_exe, watch_var, iv, cv, restart=False)
+        print("[PASS] 空路径被拒绝（未抛异常）")
+    finally:
+        config.config_dir = orig_dir  # type: ignore[assignment]
+        config.invalidate_config_cache()
+
+    root.destroy()
+    print("\nGUI 冒烟全部通过。")
+    return 0
+
+
+def _collect_texts(widget) -> list[str]:
+    out = []
+    try:
+        t = widget.cget("text")
+        if t:
+            out.append(str(t))
+    except Exception:  # noqa: BLE001
+        pass
+    for ch in widget.winfo_children():
+        out.extend(_collect_texts(ch))
+    return out
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

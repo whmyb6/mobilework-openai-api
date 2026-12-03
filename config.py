@@ -1,17 +1,112 @@
-"""服务配置：从环境变量读取，全部有安全默认值。
+"""服务配置：环境变量 > 配置文件(settings.json) > 内置默认值。
 
 设计原则：
 1. 默认只绑定回环地址，避免误暴露；
 2. 密钥、超时、并发等均可通过环境变量覆盖，便于容器化部署；
 3. 不做任何隐式网络行为，配置错误在启动时即以清晰信息暴露；
-4. 看护（watchdog）默认开启：上游 MobileWork 退出且进程不存在时自动拉起。
+4. 看护（watchdog）默认开启：上游 MobileWork 退出且进程不存在时自动拉起；
+5. GUI「设置」写入的可持久化项存于 settings.json（见 load_config_file /
+   save_config_file），环境变量优先级最高，可临时覆盖文件设置。
+
+读取优先级（高 → 低）：环境变量 > settings.json > 内置默认值。
 """
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+#: 配置文件文件名（与 config.py / exe 同目录）
+CONFIG_FILENAME = "settings.json"
+
+#: 允许写入配置文件的键（防止误写入非持久化字段）
+PERSISTENT_KEYS: tuple[str, ...] = (
+    "mobilework_exe",
+    "watch_mobilework",
+    "watch_interval",
+    "watch_cooldown",
+    "upstream_port",
+    "upstream_timeout",
+    "upstream_retries",
+)
+
+
+def config_dir() -> Path:
+    """配置文件所在目录。
+
+    - 打包为 exe 时：exe 所在目录（用户可见、可编辑）；
+    - 源码运行时：本模块（项目）目录。
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parent
+    return base
+
+
+def config_path() -> Path:
+    """settings.json 的完整路径。"""
+    return config_dir() / CONFIG_FILENAME
+
+
+def _load_config_file() -> dict:
+    """读取 settings.json；不存在或损坏时返回空字典（不抛异常）。"""
+    path = config_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+#: 进程内配置缓存（避免每次构造 Settings 都读磁盘）
+_FILE_CACHE: dict | None = None
+_FILE_CACHE_MTIME: float = -1.0
+
+
+def _file_config() -> dict:
+    """带 mtime 失效的配置文件缓存。"""
+    global _FILE_CACHE, _FILE_CACHE_MTIME  # noqa: PLW0603
+    path = config_path()
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        _FILE_CACHE, _FILE_CACHE_MTIME = {}, -1.0
+        return {}
+    if _FILE_CACHE is None or mtime != _FILE_CACHE_MTIME:
+        _FILE_CACHE = _load_config_file()
+        _FILE_CACHE_MTIME = mtime
+    return _FILE_CACHE
+
+
+def invalidate_config_cache() -> None:
+    """写入配置后调用，强制下次重新读取。"""
+    global _FILE_CACHE, _FILE_CACHE_MTIME  # noqa: PLW0603
+    _FILE_CACHE, _FILE_CACHE_MTIME = None, -1.0
+
+
+def save_config_file(updates: dict) -> Path:
+    """把 updates 合并写入 settings.json，返回写入路径。
+
+    仅写入 PERSISTENT_KEYS 中的键；其余键被忽略。已存在的其它键保留。
+    """
+    path = config_path()
+    current = _load_config_file()
+    for key, value in updates.items():
+        if key in PERSISTENT_KEYS:
+            current[key] = value
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)  # 原子替换，避免写一半损坏
+    invalidate_config_cache()
+    return path
 
 
 def _env_str(name: str, default: str = "") -> str:
@@ -59,6 +154,75 @@ def _env_keys(name: str) -> tuple[str, ...]:
     return tuple(k.strip() for k in raw.split(",") if k.strip())
 
 
+# ---------------------------------------------------------------------------
+# 取值：环境变量 > 配置文件 > 默认值
+# ---------------------------------------------------------------------------
+
+
+def _cfg_str(env_name: str, cfg_key: str, default: str = "") -> str:
+    env = _env_str(env_name)
+    if env:
+        return env
+    val = _file_config().get(cfg_key)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return default
+
+
+def _cfg_int(env_name: str, cfg_key: str, default: int, *,
+             minimum: int | None = None) -> int:
+    raw = _env_str(env_name)
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            return default
+    else:
+        val = _file_config().get(cfg_key)
+        if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+            return default
+        try:
+            value = int(val)
+        except (ValueError, TypeError):
+            return default
+    if minimum is not None and value < minimum:
+        return default
+    return value
+
+
+def _cfg_float(env_name: str, cfg_key: str, default: float, *,
+               minimum: float | None = None) -> float:
+    raw = _env_str(env_name)
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            return default
+    else:
+        val = _file_config().get(cfg_key)
+        if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+            return default
+        try:
+            value = float(val)
+        except (ValueError, TypeError):
+            return default
+    if minimum is not None and value < minimum:
+        return default
+    return value
+
+
+def _cfg_bool(env_name: str, cfg_key: str, default: bool = False) -> bool:
+    raw = _env_str(env_name).lower()
+    if raw:
+        return raw in ("1", "true", "yes", "on", "y")
+    val = _file_config().get(cfg_key)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on", "y")
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     """服务运行配置。"""
@@ -77,37 +241,42 @@ class Settings:
 
     # -- 上游（MobileWork 模型代理）---------------------------------------
     upstream_timeout: float = field(
-        default_factory=lambda: _env_float("MOBILEWORK_TIMEOUT", 300.0, minimum=1.0)
+        default_factory=lambda: _cfg_float(
+            "MOBILEWORK_TIMEOUT", "upstream_timeout", 300.0, minimum=1.0)
     )
     #: 显式指定上游端口；为空则自动发现
     upstream_port: int | None = field(
         default_factory=lambda: (
-            _env_int("MOBILEWORK_PROXY_PORT", 0, minimum=1) or None
+            _cfg_int("MOBILEWORK_PROXY_PORT", "upstream_port", 0, minimum=1) or None
         )
     )
     #: 上游调用失败的最大重试次数（仅对连接类瞬时错误重试）
     upstream_retries: int = field(
-        default_factory=lambda: _env_int("MW_UPSTREAM_RETRIES", 1, minimum=0)
+        default_factory=lambda: _cfg_int(
+            "MW_UPSTREAM_RETRIES", "upstream_retries", 1, minimum=0)
     )
 
     # -- 看护（自动拉起 MobileWork 客户端）---------------------------------
     #: 是否启用看护：上游端口不可达且 MobileWork.exe 不存在时自动拉起
     watch_mobilework: bool = field(
-        default_factory=lambda: _env_bool("MW_WATCH_MOBILEWORK", True)
+        default_factory=lambda: _cfg_bool("MW_WATCH_MOBILEWORK", "watch_mobilework", True)
     )
     #: MobileWork.exe 绝对路径（不存在时看护只告警不拉起）
     mobilework_exe: str = field(
-        default_factory=lambda: os.environ.get(
-            "MOBILEWORK_EXE", r"D:\Program Files\MobileWork\MobileWork.exe"
-        ).strip()
+        default_factory=lambda: _cfg_str(
+            "MOBILEWORK_EXE", "mobilework_exe",
+            r"D:\Program Files\MobileWork\MobileWork.exe",
+        )
     )
     #: 看护探测间隔（秒）
     watch_interval: float = field(
-        default_factory=lambda: _env_float("MW_WATCH_INTERVAL", 10.0, minimum=1.0)
+        default_factory=lambda: _cfg_float(
+            "MW_WATCH_INTERVAL", "watch_interval", 10.0, minimum=1.0)
     )
     #: 拉起重试冷却（秒）：一次拉起后，该时间内不重复拉起
     watch_cooldown: float = field(
-        default_factory=lambda: _env_float("MW_WATCH_COOLDOWN", 60.0, minimum=5.0)
+        default_factory=lambda: _cfg_float(
+            "MW_WATCH_COOLDOWN", "watch_cooldown", 60.0, minimum=5.0)
     )
 
     # -- 服务行为 ----------------------------------------------------------
@@ -143,6 +312,8 @@ class Settings:
             + ("" if self.watch_mobilework else "（不改行为）"),
             f"看护间隔/冷却 : {self.watch_interval:g}s / {self.watch_cooldown:g}s",
             f"看护 exe      : {self.mobilework_exe}",
+            f"配置文件      : {config_path()}"
+            + ("" if config_path().exists() else "（尚未创建，可在界面「设置」中保存）"),
             f"请求体上限    : {self.max_body_bytes // 1024} KB",
             f"max_tokens 上限: {self.max_tokens_ceiling}",
         ]
