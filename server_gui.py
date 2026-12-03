@@ -98,6 +98,7 @@ LOG_COLORS = {
     "ok": "#4ec9a0",         # 成功
     "ui": "#c9a4ff",         # 界面操作
     "info": "#8ab4d8",       # 提示
+    "chat": "#c0caf5",       # 与大模型对话信息（提问/回复）
 }
 
 
@@ -196,6 +197,10 @@ class ServerGui:
               detail: dict[str, Any] | None = None) -> None:
         """server.log() 的接收器：分级后连同结构化详情一起投入队列。"""
         lvl = level
+        if level == "chat":
+            # 与大模型的对话信息行保持原级别，便于单独着色
+            self.bus.push(lvl, text, detail)
+            return
         if " 5" in text or "错误" in text or "Traceback" in text or "Error" in text:
             lvl = "error"
         elif "GET " in text or "POST " in text:

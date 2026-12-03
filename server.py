@@ -228,6 +228,42 @@ def _summarize_response(body: bytes, headers: dict[str, str]) -> dict[str, Any]:
     return out
 
 
+def _extract_ask(ctx: dict[str, Any] | None) -> str:
+    """从请求上下文提取「用户提问」文本（取最后一条 user 消息）。
+
+    供主界面日志窗口直接展示与大模型的对话信息；无 messages 时回退 prompt。
+    """
+    if not isinstance(ctx, dict):
+        return ""
+    req = ctx.get("request")
+    if isinstance(req, dict):
+        msgs = req.get("messages")
+        if isinstance(msgs, list) and msgs:
+            for m in reversed(msgs):
+                if isinstance(m, dict) and m.get("role") == "user" and m.get("content"):
+                    return _clip(str(m["content"]), 500)
+            last = msgs[-1]
+            if isinstance(last, dict) and last.get("content"):
+                return _clip(str(last["content"]), 500)
+        if req.get("prompt"):
+            return _clip(str(req["prompt"]), 1000)
+    return ""
+
+
+def _extract_reply(ctx: dict[str, Any] | None, resp_text: str = "") -> str:
+    """从请求上下文提取「模型回复」文本（优先流式累计正文，其次响应内容预览）。"""
+    if resp_text:
+        return _clip(resp_text, 500)
+    if not isinstance(ctx, dict):
+        return ""
+    resp = ctx.get("response")
+    if isinstance(resp, dict):
+        for key in ("content", "text"):
+            if resp.get(key):
+                return _clip(str(resp[key]), 500)
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # 路由处理核心
 # ---------------------------------------------------------------------------
@@ -348,10 +384,11 @@ class ApiHandlers:
 
     # -- 对话补全 ----------------------------------------------------------
 
-    def chat_completions(self, body: Any, *, on_model=None) -> tuple[int, dict[str, str], list[bytes] | bytes]:
+    def chat_completions(self, body: Any, *, on_model=None, on_text=None) -> tuple[int, dict[str, str], list[bytes] | bytes]:
         """处理 /v1/chat/completions。
 
         on_model: 可选回调，在确定模型后调用 on_model(模型描述) 供日志使用。
+        on_text: 可选回调，把模型回复正文（非流式为整体，流式为逐块）回调供日志展示。
         """
         # 加载服务商清单，使裸模型名能反查到正确的 provider
         providers = upstream.load_providers()
@@ -368,7 +405,8 @@ class ApiHandlers:
             on_model(model_repr)
 
         if norm["stream"]:
-            return self._stream_response(payload, provider_id, model_id, endpoint)
+            return self._stream_response(payload, provider_id, model_id, endpoint,
+                                         on_text=on_text)
 
         result = upstream.chat(
             payload,
@@ -384,6 +422,13 @@ class ApiHandlers:
         if routed and str(routed) != model_id:
             if on_model:
                 on_model(f"{model_repr} → {routed}")
+        if on_text:
+            try:
+                content = obj["choices"][0]["message"].get("content") or ""
+            except (KeyError, IndexError, TypeError):
+                content = ""
+            if content:
+                on_text(_stringify(content))
         return self._json(obj)
 
     def _stream_response(
@@ -392,8 +437,12 @@ class ApiHandlers:
         provider_id: str,
         model_id: str,
         endpoint: upstream.Endpoint,
+        on_text=None,
     ) -> tuple[int, dict[str, str], Any]:
-        """构造 SSE 流：先探测首事件确认上游可用，再边拉取边产出分块。"""
+        """构造 SSE 流：先探测首事件确认上游可用，再边拉取边产出分块。
+
+        on_text: 可选回调，流式正文逐块回调（供主界面日志窗口累计展示回复）。
+        """
         completion_id = proto.new_id("chatcmpl")
         upstream_events = upstream.stream_chat(
             payload,
@@ -421,9 +470,12 @@ class ApiHandlers:
                         provider_id=provider_id,
                     ))
                 elif etype == "content":
+                    piece = event.get("text", "")
+                    if on_text and piece:
+                        on_text(piece)
                     yield proto.sse_pack(proto.stream_chunk(
                         completion_id=completion_id, model_id=model_id,
-                        delta={"content": event.get("text", "")},
+                        delta={"content": piece},
                         provider_id=provider_id,
                     ))
                 elif etype == "tool_calls":
@@ -458,7 +510,7 @@ class ApiHandlers:
 
     # -- 旧版文本补全 ------------------------------------------------------
 
-    def completions(self, body: Any, *, on_model=None) -> tuple[int, dict[str, str], bytes]:
+    def completions(self, body: Any, *, on_model=None, on_text=None) -> tuple[int, dict[str, str], bytes]:
         """把 /v1/completions 的 prompt 映射为 chat 的一条 user 消息。"""
         if not isinstance(body, dict):
             raise proto.ApiError("请求体必须是 JSON 对象")
@@ -476,7 +528,8 @@ class ApiHandlers:
             "stop": body.get("stop"),
             "stream": body.get("stream", False),
         }
-        status, headers, payload = self.chat_completions(chat_body, on_model=on_model)
+        status, headers, payload = self.chat_completions(
+            chat_body, on_model=on_model, on_text=on_text)
         if status != 200 or not isinstance(payload, bytes):
             return status, headers, payload
 
@@ -568,6 +621,8 @@ class Handler(BaseHTTPRequestHandler):
             "request_bytes": 0,
         }
         self._req_ctx = ctx
+        #: 本次请求拼接出的模型回复正文（供主界面日志窗口展示「对话信息」）
+        self._resp_text_parts = []  # type: ignore[attr-defined]
         return ctx
 
     @staticmethod
@@ -744,10 +799,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._req_model = model_repr  # type: ignore[attr-defined]
                 ctx["model_label"] = model_repr
 
+            def _ot(text: str) -> None:
+                # 采集流式回复正文，供主界面日志窗口展示「对话信息」
+                if text:
+                    self._resp_text_parts.append(text)  # type: ignore[attr-defined]
+
             if path == "/v1/chat/completions":
-                status, headers, payload = self.handlers.chat_completions(body, on_model=_am)
+                status, headers, payload = self.handlers.chat_completions(
+                    body, on_model=_am, on_text=_ot)
             elif path == "/v1/completions":
-                status, headers, payload = self.handlers.completions(body, on_model=_am)
+                status, headers, payload = self.handlers.completions(
+                    body, on_model=_am, on_text=_ot)
             elif path == "/v1/embeddings":
                 self._send_error_obj(proto.ApiError(
                     "上游 MobileWork 模型代理不提供 embeddings 能力。",
@@ -853,6 +915,28 @@ class Handler(BaseHTTPRequestHandler):
                 "cors_allow_origin": SETTINGS.cors_allow_origin,
             })
             log(text, detail=structured, level="request")
+            self._log_conversation(path, structured)
+
+    def _log_conversation(self, path: str, structured: dict[str, Any]) -> None:
+        """对话补全请求额外输出「提问 / 回复」两行，供主界面直接查看对话信息。
+
+        仅对 /v1/chat/completions、/v1/completions 生效；无内容时不输出空行。
+        """
+        if path not in ("/v1/chat/completions", "/v1/completions"):
+            return
+        if not SETTINGS.log_requests:
+            return
+        resp_text = "".join(getattr(self, "_resp_text_parts", []) or [])
+        ask = _extract_ask(structured)
+        reply = _extract_reply(structured, resp_text)
+        if ask:
+            log(f"  ↳ 提问: {ask}", detail={"kind": "conversation",
+                                            "role": "user", "text": ask},
+                level="chat")
+        if reply:
+            log(f"  ↳ 回复: {reply}", detail={"kind": "conversation",
+                                              "role": "assistant", "text": reply},
+                level="chat")
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         pass  # 由 _log_request 统一输出，屏蔽基类默认日志

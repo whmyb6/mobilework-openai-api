@@ -394,6 +394,25 @@ def normalize_request(body: Any, *, max_tokens_ceiling: int,
         if body.get(ext) is not None:
             payload[ext] = body[ext]
 
+    # 透传推理强度/思考开关相关参数。
+    # 湛卢客户端（agent-host.cjs）在模型选项中设置"推理强度"后，会把
+    # reasoningEffort 转成 reasoning_effort / effort / thinking 系列字段
+    # 发给 OpenAI 兼容端点。旧版本用白名单构造 payload 时丢弃了这些字段，
+    # 导致用户在湛卢里调整推理强度完全无效、思考过程行为不受控。
+    # 上游 MobileWork 代理同样透传未知字段给模型，因此这里原样放行。
+    for ext in (
+        "reasoning_effort",     # OpenAI / DeepSeek 惯例：none|minimal|low|medium|high|xhigh|max
+        "reasoningEffort",      # 湛卢 AI SDK  camelCase 写法
+        "effort",               # Codex 写法：low|medium|high|xhigh|max
+        "thinking",             # {"type": "enabled"|"disabled"|"adaptive"}
+        "enable_thinking",      # Qwen 系列布尔开关
+        "thinking_budget",      # 部分厂商的思考预算（token 数）
+        "chat_template_args",   # {"enable_thinking": bool}，Qwen3 模板参数
+        "reasoning_split",      # 部分厂商要求把思考与正文分离返回
+    ):
+        if body.get(ext) is not None:
+            payload[ext] = body[ext]
+
     return {
         "provider": provider_id,
         "model": model_id,

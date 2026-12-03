@@ -11,7 +11,7 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.5.0"
+__version__ = "1.5.2"
 
 #: 构建/发布日期（每次发布时更新）
 BUILD_DATE = "2026-12-03"
@@ -25,6 +25,30 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.5.2",
+        "date": "2026-12-03",
+        "changes": (
+            "主界面日志窗口增加「与大模型的对话信息」：对话补全请求在原有"
+            "请求摘要行后，额外输出「↳ 提问：…」与「↳ 回复：…」两行，"
+            "直接可见用户提问与模型回复正文（非流式取整体、流式累计正文块）；"
+            "新增 chat 日志级别与配色，双击仍可看完整详情。"
+        ),
+    },
+    {
+        "version": "1.5.1",
+        "date": "2026-12-03",
+        "changes": (
+            "修复推理强度设置无效问题：用 REA 静态分析湛卢客户端 "
+            "（agent-host.cjs / zl.exe / workbench）确认「推理强度」会转成 "
+            "reasoning_effort / reasoningEffort / effort / thinking 系列字段；"
+            "原 normalize_request 白名单未包含这些字段导致全部被丢弃，"
+            "用户在湛卢调整推理强度不生效。现透传 reasoning_effort、"
+            "reasoningEffort、effort、thinking、enable_thinking、"
+            "thinking_budget、chat_template_args、reasoning_split 共 8 个"
+            "推理/思考参数到上游。"
+        ),
+    },
     {
         "version": "1.5.0",
         "date": "2026-12-03",
