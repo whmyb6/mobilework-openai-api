@@ -24,6 +24,7 @@ CONFIG_FILENAME = "settings.json"
 
 #: 允许写入配置文件的键（防止误写入非持久化字段）
 PERSISTENT_KEYS: tuple[str, ...] = (
+    "host",
     "mobilework_exe",
     "watch_mobilework",
     "watch_interval",
@@ -228,7 +229,10 @@ class Settings:
     """服务运行配置。"""
 
     # -- 监听 --------------------------------------------------------------
-    host: str = field(default_factory=lambda: _env_str("MW_API_HOST", "127.0.0.1"))
+    #: 监听地址：环境变量 MW_API_HOST > settings.json 的 host > 默认 127.0.0.1。
+    #: 设为 0.0.0.0 可监听所有网卡，局域网内其他机器可访问。
+    host: str = field(default_factory=lambda: _cfg_str(
+        "MW_API_HOST", "host", "127.0.0.1"))
     port: int = field(default_factory=lambda: _env_int("MW_API_PORT", 8788, minimum=1))
 
     # -- 鉴权 --------------------------------------------------------------

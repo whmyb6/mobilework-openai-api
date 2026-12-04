@@ -98,7 +98,6 @@ LOG_COLORS = {
     "ok": "#4ec9a0",         # 成功
     "ui": "#c9a4ff",         # 界面操作
     "info": "#8ab4d8",       # 提示
-    "chat": "#c0caf5",       # 与大模型对话信息（提问/回复）
 }
 
 
@@ -197,10 +196,6 @@ class ServerGui:
               detail: dict[str, Any] | None = None) -> None:
         """server.log() 的接收器：分级后连同结构化详情一起投入队列。"""
         lvl = level
-        if level == "chat":
-            # 与大模型的对话信息行保持原级别，便于单独着色
-            self.bus.push(lvl, text, detail)
-            return
         if " 5" in text or "错误" in text or "Traceback" in text or "Error" in text:
             lvl = "error"
         elif "GET " in text or "POST " in text:
@@ -394,6 +389,7 @@ class ServerGui:
 
         # 当前生效值（含环境变量/文件/默认）
         cur = srv.SETTINGS
+        host_var = tk.StringVar(value=cur.host)
         exe_var = tk.StringVar(value=cur.mobilework_exe)
         watch_var = tk.BooleanVar(value=cur.watch_mobilework)
         interval_var = tk.StringVar(value=f"{cur.watch_interval:g}")
@@ -408,6 +404,37 @@ class ServerGui:
             top, text=f"配置文件：{cfg.config_path()}",
             bg="#1e1e24", fg="#8b98a9", font=("Consolas", 9), anchor="w")
         path_hint.pack(fill="x", **pad, pady=(0, 10))
+
+        # ---- 监听地址 ----
+        tk.Label(top, text="监听地址（host）", bg="#1e1e24",
+                 fg="#9fd3ff", font=("Microsoft YaHei UI", 10, "bold"),
+                 anchor="w").pack(fill="x", **pad, pady=(4, 2))
+        host_row = tk.Frame(top, bg="#1e1e24")
+        host_row.pack(fill="x", **pad)
+        tk.Entry(host_row, textvariable=host_var, bg="#14141a", fg="#e6e6e6",
+                 insertbackground="#e6e6e6", relief="flat",
+                 font=("Consolas", 10)).pack(side="left", fill="x", expand=True,
+                                             ipady=5)
+        host_status = tk.Label(top, text="", bg="#1e1e24", fg="#8b98a9",
+                               font=("Microsoft YaHei UI", 9), anchor="w")
+        host_status.pack(fill="x", **pad, pady=(2, 0))
+
+        def _refresh_host_status(*_a) -> None:
+            h = host_var.get().strip()
+            if h in ("0.0.0.0", "::"):
+                host_status.configure(
+                    text="0.0.0.0 = 监听所有网卡，局域网内其他机器可访问（重启生效）。",
+                    fg="#4ec9a0")
+            elif h in ("127.0.0.1", "localhost"):
+                host_status.configure(
+                    text="127.0.0.1 = 仅本机可访问（默认）。", fg="#8b98a9")
+            elif h:
+                host_status.configure(
+                    text=f"将仅监听 {h}，请确认该地址为本机网卡 IP。", fg="#e0a33a")
+            else:
+                host_status.configure(text="留空表示 127.0.0.1。", fg="#8b98a9")
+        host_var.trace_add("write", _refresh_host_status)
+        _refresh_host_status()
 
         # ---- MobileWork.exe 路径 ----
         tk.Label(top, text="MobileWork 客户端路径（MOBILEWORK_EXE）", bg="#1e1e24",
@@ -479,14 +506,14 @@ class ServerGui:
                   relief="flat", activebackground="#356b49",
                   font=("Microsoft YaHei UI", 10, "bold"),
                   command=lambda: self._save_settings(
-                      top, exe_var, watch_var, interval_var, cooldown_var,
-                      restart=True)).pack(side="left")
+                      top, host_var, exe_var, watch_var, interval_var,
+                      cooldown_var, restart=True)).pack(side="left")
         tk.Button(btns, text="仅保存", bg="#252530", fg="#9fd3ff",
                   relief="flat", activebackground="#30303a",
                   font=("Microsoft YaHei UI", 10),
                   command=lambda: self._save_settings(
-                      top, exe_var, watch_var, interval_var, cooldown_var,
-                      restart=False)).pack(side="left", padx=8)
+                      top, host_var, exe_var, watch_var, interval_var,
+                      cooldown_var, restart=False)).pack(side="left", padx=8)
         tk.Button(btns, text="取消", bg="#252530", fg="#e6e6e6",
                   relief="flat", activebackground="#30303a",
                   font=("Microsoft YaHei UI", 10),
@@ -517,11 +544,12 @@ class ServerGui:
             return
         self.bus.push("ok", f"路径有效：{p}")
 
-    def _save_settings(self, top, exe_var, watch_var,
+    def _save_settings(self, top, host_var, exe_var, watch_var,
                        interval_var, cooldown_var, *, restart: bool) -> None:
         """校验并写入 settings.json，可选重启服务使其生效。"""
         import config as cfg
 
+        host = host_var.get().strip() or "127.0.0.1"
         exe = exe_var.get().strip()
         if not exe:
             self.bus.push("error", "MobileWork 路径不能为空，未保存。")
@@ -538,9 +566,18 @@ class ServerGui:
         if cooldown < 5:
             self.bus.push("error", "拉起冷却须 ≥ 5 秒，未保存。")
             return
+        if host not in ("127.0.0.1", "localhost", "0.0.0.0", "::"):
+            import ipaddress
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                self.bus.push("error",
+                              f"监听地址「{host}」不是合法 IP（可用 0.0.0.0/127.0.0.1），未保存。")
+                return
 
         try:
             path = cfg.save_config_file({
+                "host": host,
                 "mobilework_exe": exe,
                 "watch_mobilework": bool(watch_var.get()),
                 "watch_interval": interval,
@@ -551,6 +588,8 @@ class ServerGui:
             return
 
         self.bus.push("ok", f"设置已保存到 {path}")
+        if host != "127.0.0.1":
+            self.bus.push("info", f"监听地址已设为 {host}（重启服务后局域网可访问）。")
         if os.path.exists(exe):
             self.bus.push("info", f"看护客户端路径：{exe}")
         else:
