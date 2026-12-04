@@ -53,7 +53,11 @@ def main() -> int:
     if args.self_test:
         return server.main(["--self-test"])
     argv: list[str] = ["--gui"]
-    argv += ["--host", args.host or "127.0.0.1"]
+    # 仅显式传入 --host 时透传；未传则省略，由 server.py 回落
+    # Settings.host（环境变量 MW_API_HOST > settings.json 的 host > 127.0.0.1），
+    # 从而支持在配置文件中固化监听地址（如 0.0.0.0 局域网访问）。
+    if args.host:
+        argv += ["--host", args.host]
     argv += ["--port", str(args.port)]
     argv += ["--logfile", args.logfile]
     if args.require_auth:
