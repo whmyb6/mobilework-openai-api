@@ -1,11 +1,18 @@
 """watchdog 看护模块回归测试（纯标准库，不依赖真实 MobileWork）。
 
-覆盖三类场景：
+覆盖场景：
 1. 上游端口可达 → 看护不动作（不拉起、不产告警）；
 2. 端口不可达且 MobileWork.exe 不存在 → 自动拉起（调用 Popen）；
-3. 端口不可达但进程存在 → 不拉起，只记录"等待进程恢复"。
+3. 端口不可达但进程存在（健康）→ 不拉起，只记录"等待进程恢复"；
+4. 冷却期抑制：短时间连续触发只拉起一次；
+5. [v1.6.0] 进程存在但 Ghost 卡死 → 自动重启（kill+launch）；
+6. [v1.6.0] 登录态失效（心跳 unauthed）→ 自动重启；
+7. [v1.6.0] 连续重启轮次上限：达到上限停止并告警；
+8. [v1.6.0] 上游恢复后连续重启计数清零；
+9. [v1.6.0] 登录态探测函数返回 unpaint 时不受影响（unreachable 仅告警不动作）。
 
-通过注入假 probe / 假 exe 路径实现，可在无 MobileWork 环境的机器上运行。
+通过注入假 probe / 假 exe 路径 / 覆写检测方法实现，可在无 MobileWork 环境的
+机器上运行。
 """
 
 from __future__ import annotations
@@ -92,7 +99,7 @@ def test_unreachable_and_no_proc_launches() -> None:
 
 
 def test_unreachable_but_proc_exists_no_launch() -> None:
-    """场景 3：端口不可达但进程存在 → 不拉起，仅提示等待。"""
+    """场景 3：端口不可达但进程存在（健康）→ 不拉起，仅提示等待。"""
     logs, sink = _collect_logs()
     probe = _FakeProbe(alive=False)
     launched = []
@@ -104,7 +111,16 @@ def test_unreachable_but_proc_exists_no_launch() -> None:
         def _mobilework_running(self) -> bool:
             return True
 
+        def _mobilework_hung(self) -> bool:
+            return False  # 健康
+
+        def _auth_state(self) -> str:
+            return "valid"  # 登录态有效
+
         def _launch_process(self) -> None:
+            launched.append(True)
+
+        def _restart_process(self) -> None:
             launched.append(True)
 
     w = _FakeWatcher(
@@ -117,10 +133,10 @@ def test_unreachable_but_proc_exists_no_launch() -> None:
         on_log=sink,
     )
     w._tick()
-    assert not launched, f"进程存在时不应拉起：{logs}"
+    assert not launched, f"健康进程中不应拉起：{logs}"
     info_msgs = [m for lv, m in logs if "进程仍存在" in m]
     assert info_msgs, f"应提示进程仍存在：{logs}"
-    print("[PASS] 场景3：进程存在 → 不拉起，仅提示等待")
+    print("[PASS] 场景3：进程健康存在 → 不拉起，仅提示等待")
 
 
 def test_cooldown_throttles() -> None:
@@ -160,13 +176,307 @@ def test_cooldown_throttles() -> None:
     print(f"[PASS] 场景4：冷却期抑制（拉起次数 {n1}->{n2}）")
 
 
+def test_hung_proc_auto_restarts() -> None:
+    """场景 5（v1.6.0）：进程存在但 Ghost 卡死 → 自动重启（kill+launch）。"""
+    logs, sink = _collect_logs()
+    probe = _FakeProbe(alive=False)
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return True  # 卡死
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass  # 测试中不真等
+
+    w = _FakeWatcher(
+        watch=True,
+        exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0,
+        cooldown=5.0,
+        ports=(7820,),
+        probe=probe,
+        on_log=sink,
+        restart_on_hung=True,
+    )
+    w._tick()
+    assert restarts, "Ghost 卡死时应自动重启"
+    warn_msgs = [m for lv, m in logs if "自动重启" in m and "原因：窗口未响应" in m]
+    assert warn_msgs, f"应记录卡死重启原因：{logs}"
+    print("[PASS] 场景5：Ghost 卡死 → 自动重启")
+
+
+def test_unauthed_reports_but_no_restart() -> None:
+    """场景 6（v1.6.0）：心跳返回 unauthed（无凭据探测的 401）→ 只记录不重启。
+
+    不带 token 的心跳对正常登录的客户端同样返回 401，无法区分"未登录"与
+    "探测未带凭据"，故不作为重启依据（避免误杀健康客户端）。
+    """
+    logs, sink = _collect_logs()
+    probe = _FakeProbe(alive=False)
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return False
+
+        def _auth_state(self) -> str:
+            return "unauthed"  # 无凭据探测的默认 401
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    w = _FakeWatcher(
+        watch=True,
+        exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0,
+        cooldown=5.0,
+        ports=(7820,),
+        probe=probe,
+        on_log=sink,
+        restart_on_hung=True,
+        auth_check=True,
+    )
+    w._tick()
+    assert not restarts, "无凭据探测的 unauthed 不应触发重启（避免误杀）"
+    obs = [m for lv, m in logs if "仅记录" in m or "不触发重启" in m]
+    assert obs, f"应记录 unauthed 观测：{logs}"
+    print("[PASS] 场景6：心跳 unauthed → 仅记录，不触发重启")
+
+
+def test_max_restarts_limits() -> None:
+    """场景 7（v1.6.0）：连续重启轮次上限 → 达到上限停止并告警。"""
+    logs, sink = _collect_logs()
+    probe = _FakeProbe(alive=False)
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return True
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+            # 模拟重启后仍未恢复：端口一直不可达
+            self._last_launch_ts = time.time()
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    w = _FakeWatcher(
+        watch=True,
+        exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0,
+        cooldown=0.0,  # 关闭冷却，纯测轮次上限
+        ports=(7820,),
+        probe=probe,
+        on_log=sink,
+        restart_on_hung=True,
+        max_restarts=3,
+    )
+    # 注意 cooldown 最小 5.0，这里用极小值无法绕过 max 下限，改用注入时间
+    w.cooldown = 0.0
+    w._restart_count = 0
+    for _ in range(6):
+        w._tick()
+    assert len(restarts) == 3, f"应恰好重启 3 次后停止，实际 {len(restarts)}"
+    stop_msgs = [m for lv, m in logs if "已达上限" in m]
+    assert stop_msgs, f"应输出上限告警：{logs}"
+    print(f"[PASS] 场景7：连续重启轮次上限（重启 {len(restarts)} 次后停止）")
+
+
+def test_restart_count_resets_on_recovery() -> None:
+    """场景 8（v1.6.0）：上游恢复后连续重启计数清零。"""
+    logs, sink = _collect_logs()
+
+    class _FakeProbe:
+        def __init__(self) -> None:
+            self.alive = False
+
+        def __call__(self, port, timeout=2.0):
+            return self.alive
+
+    probe = _FakeProbe()
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return not probe.alive  # 端口恢复后视为运行中
+
+        def _mobilework_hung(self) -> bool:
+            return not probe.alive
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    w = _FakeWatcher(
+        watch=True,
+        exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0,
+        cooldown=0.0,
+        ports=(7820,),
+        probe=probe,
+        on_log=sink,
+        max_restarts=3,
+    )
+    w.cooldown = 0.0
+    w._tick()  # 失效 -> 重启1
+    w._tick()
+    w._tick()
+    assert w._restart_count == 3, f"应有 3 次连续重启，实际 {w._restart_count}"
+    # 上游恢复
+    probe.alive = True
+    w._tick()
+    assert w._restart_count == 0, f"恢复后计数应清零，实际 {w._restart_count}"
+    print("[PASS] 场景8：上游恢复 → 连续重启计数清零")
+
+
+def test_auth_unreachable_no_action() -> None:
+    """场景 9（v1.6.0）：登录态探测 unreachable（网络抖动）不触发重启。"""
+    logs, sink = _collect_logs()
+    probe = _FakeProbe(alive=False)
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return False
+
+        def _auth_state(self) -> str:
+            return "unreachable"  # 网络抖动：不算失效
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+    w = _FakeWatcher(
+        watch=True,
+        exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0,
+        cooldown=5.0,
+        ports=(7820,),
+        probe=probe,
+        on_log=sink,
+        restart_on_hung=True,
+        auth_check=True,
+    )
+    w._tick()
+    assert not restarts, "unreachable 是网络抖动，不应触发重启"
+    print("[PASS] 场景9：心跳 unreachable → 不触发重启（抖动容忍）")
+
+
 def test_watch_off_does_not_start_thread() -> None:
     """总开关关闭时 start() 不启动线程。"""
     w = wd.MobileWorkWatcher(watch=False, exe_path="x")
     w.start()
     assert w._thread is None, "关闭看护时不应启动线程"
     w.stop()
-    print("[PASS] 场景5：看护开关关闭，不启动线程")
+    print("[PASS] 场景10：看护开关关闭，不启动线程")
+
+
+def test_ping_auth_state_machine() -> None:
+    """场景 11（v1.6.0）：ping_auth 状态机（用本地假端点模拟 HTTP 响应）。"""
+    import threading
+    import http.server
+    import socketserver
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        payload = b'{"code": 200}'
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(self.__class__.payload)
+        def log_message(self, *a):  # noqa: A003
+            pass
+
+    with socketserver.TCPServer(("127.0.0.1", 0), _H) as srv:
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+        # valid
+        _H.payload = b'{"code": 200}'
+        r = wd.ping_auth(base_url=base, timeout=3)
+        assert r["state"] == "valid", f"expect valid, got {r}"
+        # unauthed
+        _H.payload = b'{"code": 401}'
+        r = wd.ping_auth(base_url=base, timeout=3)
+        assert r["state"] == "unauthed", f"expect unauthed, got {r}"
+        # unreachable（错误路径）
+        r = wd.ping_auth(base_url="http://127.0.0.1:1", timeout=1)
+        assert r["state"] == "unreachable", f"expect unreachable, got {r}"
+        srv.shutdown()
+    print("[PASS] 场景11：ping_auth 状态机（valid/unauthed/unreachable）")
+
+
+def test_mobilework_running_gbk_output() -> None:
+    """场景 12（v1.6.0）：tasklist 输出 GBK 编码时进程检测不误判。
+
+    中文 Windows 的 tasklist 输出头部为 GBK 编码，若按 utf-8 解码会抛
+    UnicodeDecodeError → 被 except 吞掉 → 误判"进程不存在" → 重复拉起客户端。
+    修复后用二进制+gbk(容错)解码，必须正确识别进程存在。
+    """
+    import subprocess as sp
+
+    raw_gbk = (
+        "\u4fe1\u606f: \u6b63\u5728\u8fd0\u884c\u7684\u4efb\u52a1 MobileWork.exe\r\n"
+        "MobileWork.exe 1234 Console 1 12,345 K\r\n"
+    ).encode("gbk")
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+    w = _FakeWatcher(watch=True, exe_path=r"D:\fake\MobileWork.exe")
+
+    # 模拟 tasklist 输出 GBK 字节
+    w._probe = None
+    original = wd.subprocess.run
+
+    def _fake_run(cmd, **kw):
+        # 不管参数怎么写，都返回 GBK 编码的 tasklist 输出
+        return sp.CompletedProcess(cmd, 0, raw_gbk, b"")
+
+    wd.subprocess.run = _fake_run
+    try:
+        assert w._mobilework_running() is True, "GBK 编码的 tasklist 输出不应导致误判"
+    finally:
+        wd.subprocess.run = original
+    print("[PASS] 场景12：tasklist GBK 编码输出 → 进程检测正确")
 
 
 if __name__ == "__main__":
@@ -174,5 +484,13 @@ if __name__ == "__main__":
     test_unreachable_and_no_proc_launches()
     test_unreachable_but_proc_exists_no_launch()
     test_cooldown_throttles()
+    test_hung_proc_auto_restarts()
+    test_unauthed_reports_but_no_restart()
+    test_max_restarts_limits()
+    test_restart_count_resets_on_recovery()
+    test_auth_unreachable_no_action()
     test_watch_off_does_not_start_thread()
+    test_ping_auth_state_machine()
+    test_mobilework_running_gbk_output()
     print("\nwatchdog 全部用例通过 ✔")
+

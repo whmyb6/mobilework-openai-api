@@ -32,6 +32,10 @@ PERSISTENT_KEYS: tuple[str, ...] = (
     "upstream_port",
     "upstream_timeout",
     "upstream_retries",
+    "watch_restart_on_hung",
+    "watch_auth_check",
+    "watch_oidc_base",
+    "watch_max_restarts",
 )
 
 
@@ -281,6 +285,27 @@ class Settings:
     watch_cooldown: float = field(
         default_factory=lambda: _cfg_float(
             "MW_WATCH_COOLDOWN", "watch_cooldown", 60.0, minimum=5.0)
+    )
+    #: 进程存在但卡死/会话失效时自动重启（v1.6.0；参考 mobilework-relogin）
+    #: 关闭时仅保留"进程不存在则拉起"的旧行为
+    watch_restart_on_hung: bool = field(
+        default_factory=lambda: _cfg_bool(
+            "MW_WATCH_RESTART_ON_HUNG", "watch_restart_on_hung", True)
+    )
+    #: 启用登录态心跳校验（OIDC gm/client/ping；端口通但 unauthed 视为失效）
+    watch_auth_check: bool = field(
+        default_factory=lambda: _cfg_bool(
+            "MW_WATCH_AUTH_CHECK", "watch_auth_check", True)
+    )
+    #: OIDC 心跳端点显式覆盖（默认自动发现 .env.demo.local）；留空 = 自动
+    watch_oidc_base: str = field(
+        default_factory=lambda: _cfg_str(
+            "MW_WATCH_OIDC_BASE", "watch_oidc_base", "")
+    )
+    #: 连续重启轮次上限（防死循环弹进程；0 = 不限制）
+    watch_max_restarts: int = field(
+        default_factory=lambda: _cfg_int(
+            "MW_WATCH_MAX_RESTARTS", "watch_max_restarts", 3, minimum=0)
     )
 
     # -- 服务行为 ----------------------------------------------------------

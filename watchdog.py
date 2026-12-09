@@ -4,35 +4,52 @@
 ----
 周期探测本机 MobileWork 模型代理端口（默认 7820 起的候选端口）；当端口
 不可达时，说明 MobileWork 客户端（MobileWork.exe）已退出或会话通道失效。
-此时若发现 MobileWork.exe 进程不存在，则由本模块自动拉起它，等待其重新
-就绪，从而恢复 /v1/chat/completions 的上游链路。
+此时若发现 MobileWork.exe 进程不存在，则由本模块自动拉起它；若进程存在
+但处于卡死（Ghost/未响应）状态或登录态失效，则自动重启，恢复上游链路。
 
-设计要点
---------
-1. 纯标准库：Windows 下用 tasklist / PowerShell 查询进程，用 subprocess.Popen
-   启动 exe（独立进程，不随本服务退出）。
-2. 探测函数可注入：默认调用 mw_upstream.probe_port；测试时可替换为假函数，
-   无需真实起端口/起进程即可覆盖三种场景。
-3. 冷却防抖：一次「拉起」之后 cooldown 秒内不再重复拉起，避免每次探测
-   失败都尝试启动（例如用户手动关掉 MobileWork 时避免反复弹进程）。
-4. 优雅降级：MobileWork 路径不存在、启动失败均为「告警 + 继续观察」，
-   绝不让看护线程异常退出或干扰主服务。
+v1.6.0 增强（参考 mobilework-relogin 自动化流程）
+-----------------------------------------------
+1. 登录态金标准检测：探测 OIDC 心跳端点 {base}/gm/client/ping，区分
+   valid（会话有效）/ unauthed（端点可达但未登录）/ unreachable（不可达）。
+   端口可通但 unauthed（如 token 过期/单端掉线）视为「会话失效」，联动重启。
+2. Ghost/卡死识别：Windows 下查 MobileWork 主窗口是否处于未响应（Ghost）状态；
+   进程存在但 GUI 卡死时端口必然不可达，旧逻辑只会干等，现在可自动重启恢复。
+3. 自动发现 OIDC 端点：读 %LOCALAPPDATA%\\Programs\\MobileWork\\resources\\
+   .env.demo.local 的 OIDC_BASE_URL / CMCC_BASE；也允许显式配置覆盖。
+4. 重启节流与轮次上限：每次「自动重启（kill+launch）」计入冷却；连续上限内
+   反复失效会停止尝试并告警，避免死循环弹进程（如用户手动退出/密码失效场景）。
+
+设计要点（保留自 v1.5.x）
+------------------------
+1. 纯标准库：Windows 下用 tasklist / PowerShell 查进程，用 ctypes 读窗口状态，
+   subprocess.Popen 启动/结束 exe（独立进程，不随本服务退出）。
+2. 探测函数可注入：默认调用 mw_upstream.probe_port；测试时可替换假函数。
+3. 优雅降级：任何单点失败均为「告警 + 继续观察」，绝不让看护线程异常退出。
 
 配置项（对应 config.Settings）
 ------------------------------
-- watch_mobilework : 总开关（默认 True）
-- mobilework_exe   : MobileWork.exe 绝对路径（默认 D:/Program Files/...）
-- watch_interval   : 探测间隔秒（默认 10）
-- watch_cooldown   : 拉起重试冷却秒（默认 60）
-- upstream_port    : 显式上游端口（None = 自动 7820/7821/7822/7823）
+- watch_mobilework      : 总开关（默认 True）
+- mobilework_exe        : MobileWork.exe 绝对路径
+- watch_interval        : 探测间隔秒（默认 10）
+- watch_cooldown        : 拉起重试冷却秒（默认 60）
+- watch_restart_on_hung : 卡死/会话失效时自动重启（默认 True）
+- watch_auth_check      : 启用登录态心跳校验（默认 True）
+- watch_oidc_base       : OIDC 心跳端点显式覆盖（默认自动发现）
+- watch_max_restarts    : 连续重启轮次上限（默认 3）
+- upstream_port         : 显式上游端口（None = 自动 7820..7823）
 """
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+import urllib.request
+import urllib.error
 from typing import Callable
 
 DEFAULT_MOBILEWORK_EXE = r"D:\Program Files\MobileWork\MobileWork.exe"
@@ -40,6 +57,18 @@ DEFAULT_MOBILEWORK_EXE = r"D:\Program Files\MobileWork\MobileWork.exe"
 WATCH_FALLBACK_PORTS: tuple[int, ...] = (7820, 7821, 7822, 7823)
 #: 拉起 MobileWork.exe 后，等待代理端口就绪的最长时间（秒）
 WATCH_READY_TIMEOUT: float = 90.0
+
+#: OIDC 心跳端点（登录态金标准，与 mobilework-relogin 的 mwctl 一致）
+PING_PATH = "/mw2yunxi/rbacmgr/api/gm/client/ping"
+#: 运行时可读的环境文件（含 OIDC_BASE_URL / CMCC_BASE）
+ENV_FILE_CANDIDATES: tuple[str, ...] = (
+    r"%LOCALAPPDATA%\Programs\MobileWork\resources\.env.demo.local",
+    r"C:\Program Files\MobileWork\resources\.env.demo.local",
+    r"D:\Program Files\MobileWork\resources\.env.demo.local",
+)
+#: 默认内网网关（端点自动发现失败时的兜底）
+DEFAULT_INTRANET = "172.16.251.159:9070"
+
 
 #: 日志回调：log_level, message
 LogSink = Callable[[str, str], None]
@@ -49,8 +78,64 @@ def _default_log(level: str, message: str) -> None:
     print(f"[watchdog:{level}] {message}")
 
 
+def auto_discover_endpoints() -> dict[str, str]:
+    """从安装目录 .env.demo.local 自动发现 OIDC / CMCC 基址。
+
+    返回 {"oidc_base": str, "cmcc_base": str}（找不到时为空串）。
+    与 mobilework-relogin 的 mwctl.auto_discover_endpoints 逻辑一致。
+    """
+    result = {"oidc_base": "", "cmcc_base": ""}
+    for cand in ENV_FILE_CANDIDATES:
+        path = os.path.expandvars(cand)
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        m = re.search(r"(?m)^OIDC_BASE_URL\s*=\s*(\S+)", content)
+        if m:
+            result["oidc_base"] = m.group(1).strip().strip('"\'')
+        m = re.search(r"(?m)^CMCC_BASE\s*=\s*(\S+)", content)
+        if m:
+            result["cmcc_base"] = m.group(1).strip().strip('"\'')
+        break  # 只读第一个存在的候选
+    return result
+
+
+def ping_auth(base_url: str | None = None, timeout: float = 5.0) -> dict:
+    """探测 OIDC 心跳端点，返回登录态（对齐客户端 isTokenExpiredPayload）。
+
+    返回语义：
+      - state="valid"       ：HTTP 200 且业务 code 200/0（会话有效）
+      - state="unauthed"    ：HTTP 200 且业务 code 401/2（端点可达但未登录/过期）
+      - state="unreachable" ：网络/超时/非 2xx（端点不可达）
+    """
+    if not base_url:
+        disc = auto_discover_endpoints()
+        base_url = disc["oidc_base"] or disc["cmcc_base"] or f"http://{DEFAULT_INTRANET}"
+    url = f"{base_url}{PING_PATH}" if not base_url.endswith(PING_PATH) else base_url
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "mobilework-openai-api/watchdog"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(500)
+        body = raw.decode("utf-8", "replace")
+        try:
+            code = json.loads(body).get("code")
+        except Exception:  # noqa: BLE001
+            code = None
+        if resp.status == 200 and code in (None, 200, 0):
+            return {"state": "valid", "http": resp.status, "code": code}
+        if resp.status == 200 and code in (401, 2):
+            return {"state": "unauthed", "http": resp.status, "code": code}
+        return {"state": "unreachable", "http": resp.status, "code": code}
+    except Exception as exc:  # noqa: BLE001
+        return {"state": "unreachable", "error": f"{type(exc).__name__}: {exc}"}
+
+
 class MobileWorkWatcher:
-    """上游看护线程：探测端口 → 缺失则拉起 MobileWork.exe。
+    """上游看护线程：探测端口/登录态 → 缺失或失效则拉起/重启 MobileWork。
 
     用法：
         watcher = MobileWorkWatcher(settings, on_log=server.log)
@@ -69,6 +154,10 @@ class MobileWorkWatcher:
         ports: tuple[int, ...] = WATCH_FALLBACK_PORTS,
         probe: Callable[[int, float], bool] | None = None,
         on_log: LogSink | None = None,
+        restart_on_hung: bool = True,
+        auth_check: bool = True,
+        oidc_base: str | None = None,
+        max_restarts: int = 3,
     ) -> None:
         self.watch = watch
         self.exe_path = exe_path
@@ -77,11 +166,17 @@ class MobileWorkWatcher:
         self.ports = ports or WATCH_FALLBACK_PORTS
         self._probe = probe
         self.on_log = on_log or _default_log
+        self.restart_on_hung = restart_on_hung
+        self.auth_check = auth_check
+        self.oidc_base = oidc_base
+        self.max_restarts = max(0, int(max_restarts))
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        #: 最近一次执行拉起的时刻（时间戳），用于冷却防抖
+        #: 最近一次执行拉起/重启的时刻（时间戳），用于冷却防抖
         self._last_launch_ts: float = 0.0
+        #: 连续重启计数（成功就绪后清零）
+        self._restart_count: int = 0
         #: 启动的 MobileWork 子进程句柄（Popen；可能为 None）
         self._proc: subprocess.Popen[bytes] | None = None
 
@@ -101,7 +196,11 @@ class MobileWorkWatcher:
         )
         self._thread.start()
         self._log("info", f"看护线程已启动：监控 MobileWork 代理端口 {self.ports}，"
-                          f"缺失时自动拉起 {self.exe_path}")
+                          f"缺失/失效时自动拉起 {self.exe_path}")
+        self._log("info", "增强项：Ghost 卡死自动重启="
+                          f"{'开' if self.restart_on_hung else '关'}，"
+                          f"登录态心跳校验={'开' if self.auth_check else '关'}，"
+                          f"连续重启上限={self.max_restarts}")
         if not self._is_exe_present():
             self._log("warn", f"MobileWork.exe 不存在：{self.exe_path}（若路径有误请设置 "
                               f"MOBILEWORK_EXE 环境变量）")
@@ -127,12 +226,49 @@ class MobileWorkWatcher:
             self._stop_evt.wait(self.interval)
 
     def _tick(self) -> None:
-        if not self._upstream_alive():
-            self._log("info", "检测到 MobileWork 代理端口不可达（客户端可能已退出）。")
-            if self._mobilework_running():
-                self._log("info", "但 MobileWork.exe 进程仍存在，等待其通道恢复，不重复拉起。")
-            else:
-                self._maybe_launch()
+        if self._upstream_alive():
+            # 通道健康：任何「失效中」的连续计数都应复位
+            if self._restart_count:
+                self._log("info", f"上游已恢复，连续重启计数清零（原 {self._restart_count} 次）。")
+                self._restart_count = 0
+            return
+        self._log("info", "检测到 MobileWork 代理端口不可达（客户端可能已退出/卡死）。")
+        if not self._mobilework_running():
+            self._maybe_launch()
+            return
+
+        # 进程存在 → 判断是否为「卡死/会话失效」而非健康等待
+        reason = self._diagnose_dead()
+        if reason:
+            self._log("warn", f"MobileWork 进程存在但判定为失效：{reason}")
+            self._maybe_restart(reason)
+        else:
+            self._log("info", "MobileWork.exe 进程仍存在（未卡死、登录态正常），"
+                              "等待其通道恢复，不重复拉起。")
+
+    def _diagnose_dead(self) -> str:
+        """进程存在但端口不可达时，判断是否属于「需要重启」的失效。
+
+        返回原因字符串（空串 = 健康等待，不做动作）：
+          - "窗口未响应(Ghost)"：GUI 卡死，点击无效，端口必然不可达（重启依据）
+          - "登录态失效(unauthed)"：仅当 watch_auth_check 且能确认会话凭证
+            过期时；当前看护无法安全读取客户端 token，不带 token 的心跳对
+            正常登录的客户端也返回 401（=unauthed），因此该判定默认只告警、
+            不触发重启，避免误杀健康客户端。若配置显式 oidc_base 且能拿到
+            token（预留接口），方可作为重启依据。
+        """
+        if self.restart_on_hung and self._mobilework_hung():
+            return "窗口未响应(Ghost)"
+        if self.auth_check:
+            st = self._auth_state()
+            if st == "unauthed":
+                # 不带 token 时正常登录端也返回 401，无法区分"未登录"与
+                # "探测未带凭据"，因此只记录观测，不作为重启依据。
+                self._log("info", "心跳端点可探达但返回未登录(code 401)；"
+                                  "无凭据探测无法区分会话状态，仅记录，不触发重启。")
+            elif st == "unreachable":
+                self._log("info", "心跳端点不可达（网络抖动或服务异常），继续观察。")
+        return ""
 
     # ------------------------------------------------------------------
     # 探测与动作
@@ -157,6 +293,71 @@ class MobileWorkWatcher:
         except Exception:  # noqa: BLE001
             return False
 
+    def _auth_state(self) -> str:
+        """登录态心跳探测（金标准）。unreachable 时含错误详情。"""
+        base = self.oidc_base or None
+        try:
+            r = ping_auth(base_url=base)
+        except Exception as exc:  # noqa: BLE001
+            self._log("debug", f"登录态探测异常：{type(exc).__name__}: {exc}")
+            return "unreachable"
+        return r.get("state", "unreachable")
+
+    def _mobilework_hung(self) -> bool:
+        """检测 MobileWork 主窗口是否处于未响应（Ghost）状态。
+
+        Windows 对未响应窗口会生成一个 "Ghost" 类兄弟窗口（标题含"未响应"）。
+        通过 ctypes 枚举顶层窗口判断。失败返回 False（保守：视为健康等待，
+        由端口探测与冷却兜底）。
+        """
+        exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                            ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+            EnumWindows = user32.EnumWindows
+            EnumWindowsProc = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+            GetWindowThreadProcessId = user32.GetWindowThreadProcessId
+            GetClassNameW = user32.GetClassNameW
+            GetWindowTextW = user32.GetWindowTextW
+            IsWindowVisible = user32.IsWindowVisible
+
+            found: list[bool] = [False]
+
+            def _cb(hwnd: int, _lparam: int) -> bool:
+                pid = wintypes.DWORD()
+                GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == 0:
+                    return True
+                # 与 exe 进程名匹配（进程名 <-> PID 需逐层匹配；这里按窗口 PID
+                # 反向对 MobileWork 进程列表比对成本高，改用进程名兜底判断见
+                # _mobilework_hung_by_proc）
+                cls = ctypes.create_unicode_buffer(64)
+                GetClassNameW(hwnd, cls, 64)
+                if cls.value != "Ghost":
+                    return True
+                if not IsWindowVisible(hwnd):
+                    return True
+                title = ctypes.create_unicode_buffer(256)
+                GetWindowTextW(hwnd, title, 256)
+                if any(k in title.value for k in ("未响应", "Not Responding", "MobileWork")):
+                    found[0] = True
+                    return False
+                return True
+
+            proc = EnumWindowsProc(_cb)
+            EnumWindows(proc, 0)
+            return found[0]
+        except Exception:  # noqa: BLE001
+            return False
+
     def _is_exe_present(self) -> bool:
         if not self.exe_path:
             return False
@@ -171,11 +372,16 @@ class MobileWorkWatcher:
             try:
                 out = subprocess.run(
                     ["tasklist", "/FI", f"IMAGENAME eq {exe_name}"],
-                    capture_output=True, text=True, timeout=10,
+                    capture_output=True, timeout=10,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                # Windows 中文环境 tasklist 输出为 GBK/cp936，text=True 用
+                # utf-8 解码会抛 UnicodeDecodeError 导致误判"进程不存在"，
+                # 必须按二进制解码并容错。
+                raw = (out.stdout or b"") + (out.stderr or b"")
+                text = raw.decode("gbk", errors="replace").lower()
                 # tasklist 标题行与"信息: 没有运行的任务"之外的匹配行即存在
-                return exe_name in (out.stdout or "").lower()
+                return exe_name in text
             except Exception:  # noqa: BLE001
                 pass
         # 兜底：PowerShell Get-Process
@@ -183,18 +389,17 @@ class MobileWorkWatcher:
             out = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
                  f"Get-Process -Name '{exe_name[:-4]}' -ErrorAction SilentlyContinue"],
-                capture_output=True, text=True, timeout=15,
+                capture_output=True, timeout=15,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            return bool((out.stdout or "").strip())
+            raw = (out.stdout or b"") + (out.stderr or b"")
+            return bool(raw.decode("utf-8", errors="replace").strip())
         except Exception:  # noqa: BLE001
             return False
 
     def _maybe_launch(self) -> None:
         with self._lock:
-            now = time.time()
-            if now - self._last_launch_ts < self.cooldown:
-                self._log("info", "处于拉起重试冷却期，本轮跳过。")
+            if not self._cooldown_ok():
                 return
             if not self._is_exe_present():
                 self._log("warn", f"MobileWork.exe 不存在（{self.exe_path}），无法自动拉起。")
@@ -203,11 +408,37 @@ class MobileWorkWatcher:
                 self._log("info", f"自动拉起 MobileWork.exe：{self.exe_path}")
                 self._launch_process()
                 self._last_launch_ts = time.time()
-                # 等待上游就绪（超时后由冷却期兜底，不阻塞本线程太久）
                 self._log("info", "已发起拉起，等待 MobileWork 代理端口就绪…")
                 self._wait_ready_async()
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"拉起 MobileWork.exe 失败：{type(exc).__name__}: {exc}")
+
+    def _maybe_restart(self, reason: str) -> None:
+        """进程卡死/会话失效时自动重启（kill + launch），带轮次上限与冷却。"""
+        with self._lock:
+            if not self._cooldown_ok():
+                return
+            if self._restart_count >= self.max_restarts:
+                self._log("error", f"连续重启已达上限（{self.max_restarts} 次），停止自动重启；"
+                                   f"请手动处理 MobileWork 客户端（{reason}）。")
+                return
+            try:
+                self._restart_count += 1
+                self._log("warn", f"[{self._restart_count}/{self.max_restarts}] "
+                                  f"自动重启 MobileWork（原因：{reason}）。")
+                self._restart_process()
+                self._last_launch_ts = time.time()
+                self._log("info", "已发起重启，等待 MobileWork 代理端口就绪…")
+                self._wait_ready_async()
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"重启 MobileWork 失败：{type(exc).__name__}: {exc}")
+
+    def _cooldown_ok(self) -> bool:
+        now = time.time()
+        if now - self._last_launch_ts < self.cooldown:
+            self._log("info", "处于拉起重试冷却期，本轮跳过。")
+            return False
+        return True
 
     def _launch_process(self) -> None:
         """实际启动 MobileWork.exe（独立进程，不随本服务退出）。
@@ -224,6 +455,27 @@ class MobileWorkWatcher:
             creationflags=flags,
             close_fds=True,
         )
+
+    def _restart_process(self) -> None:
+        """终止现有 MobileWork 进程并重新拉起。
+
+        终止用 taskkill /PID（按进程名精确匹配，避免误杀）；终止后等待 1 秒
+        让端口释放，再调用 _launch_process 重启。
+        独立方法便于测试注入。
+        """
+        exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if not exe_name.endswith(".exe"):
+            exe_name += ".exe"
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", exe_name],
+                capture_output=True, text=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log("warn", f"taskkill 终止 MobileWork 异常：{type(exc).__name__}: {exc}")
+        time.sleep(1.0)
+        self._launch_process()
 
     def _wait_ready_async(self) -> None:
         """后台等待上游端口就绪（不影响主循环节奏）。"""

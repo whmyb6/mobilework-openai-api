@@ -987,6 +987,10 @@ def start_watchdog(settings: Settings) -> object:
             ports=getattr(settings, "upstream_port", None) and (settings.upstream_port,)
             or wd.WATCH_FALLBACK_PORTS,
             on_log=lambda level, msg: log(f"看护: {msg}", level=level),
+            restart_on_hung=settings.watch_restart_on_hung,
+            auth_check=settings.watch_auth_check,
+            oidc_base=settings.watch_oidc_base or None,
+            max_restarts=settings.watch_max_restarts,
         )
         watcher.start()
         _WATCHER = watcher

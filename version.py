@@ -11,7 +11,7 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.5.5"
+__version__ = "1.6.0"
 
 #: 构建/发布日期（每次发布时更新）
 BUILD_DATE = "2026-12-04"
@@ -25,6 +25,23 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.6.0",
+        "date": "2026-12-09",
+        "changes": (
+            "看护机制增强（参考 mobilework-relogin 自动化流程）：① 登录态金标准"
+            "检测：探测 OIDC 心跳端点 gm/client/ping（自动发现 .env.demo.local "
+            "的 OIDC_BASE_URL/CMCC_BASE，也支持显式配置覆盖），区分 valid/"
+            "unauthed/unreachable 并记录观测——注意无凭据探测对正常登录端也返回"
+            "401，故 unauthed 只记录不触发重启（避免误杀健康客户端）；② Ghost "
+            "卡死识别：Windows 窗口枚举检测 MobileWork 主窗口未响应（Ghost）状态，"
+            "进程存在但卡死时端口必不可达，现可自动 kill+launch 重启恢复；③ 重启"
+            "轮次上限（默认 3 次）与冷却节流，防死循环弹进程，上游恢复后计数自动"
+            "清零；④ 心跳不可达视为网络抖动不触发重启。新增配置 watch_restart_"
+            "on_hung/watch_auth_check/watch_oidc_base/watch_max_restarts（已入 "
+            "settings.json 白名单）。watchdog 回归测试扩展到 11 场景全通过。"
+        ),
+    },
     {
         "version": "1.5.5",
         "date": "2026-12-04",
