@@ -39,6 +39,10 @@ PERSISTENT_KEYS: tuple[str, ...] = (
     "detail_log_max_mb",
     "detail_log_max_files",
     "detail_log_max_field",
+    "circuit_breaker_enabled",
+    "circuit_breaker_threshold",
+    "circuit_breaker_cooldown",
+    "circuit_breaker_half_open_limit",
 )
 
 
@@ -335,6 +339,29 @@ class Settings:
         default_factory=lambda: _cfg_int(
             "MW_DETAIL_LOG_MAX_FIELD", "detail_log_max_field", 2000, minimum=100)
     )
+
+    # -- 上游 401 熔断（v1.6.3）-------------------------------------------
+    #: 是否启用上游鉴权失败熔断：连续出现登录态失效(401/403)时暂停调用上游
+    circuit_breaker_enabled: bool = field(
+        default_factory=lambda: _cfg_bool(
+            "MW_CIRCUIT_BREAKER_ENABLED", "circuit_breaker_enabled", True)
+    )
+    #: 触发熔断的连续 401 阈值（默认 5 次）
+    circuit_breaker_threshold: int = field(
+        default_factory=lambda: _cfg_int(
+            "MW_CIRCUIT_BREAKER_THRESHOLD", "circuit_breaker_threshold", 5, minimum=2)
+    )
+    #: 熔断冷却时间（秒）：熔断后此期间内快速失败，不调用上游
+    circuit_breaker_cooldown: float = field(
+        default_factory=lambda: _cfg_float(
+            "MW_CIRCUIT_BREAKER_COOLDOWN", "circuit_breaker_cooldown", 60.0, minimum=1.0)
+    )
+    #: 半开探测允许的请求数（默认 1：熔断冷却结束后放行一个请求探测上游）
+    circuit_breaker_half_open_limit: int = field(
+        default_factory=lambda: _cfg_int(
+            "MW_CIRCUIT_BREAKER_HALF_OPEN_LIMIT", "circuit_breaker_half_open_limit",
+            1, minimum=1)
+    )
     #: 是否允许上游自签名/无证书场景（默认关闭）
     cors_allow_origin: str = field(
         default_factory=lambda: _env_str("MW_CORS_ALLOW_ORIGIN", "*")
@@ -365,6 +392,9 @@ class Settings:
             f"max_tokens 上限: {self.max_tokens_ceiling}",
             f"详细日志轮转  : {self.detail_log_max_mb:g}MB × "
             f"{self.detail_log_max_files} 个 / 字段 {self.detail_log_max_field} 字符",
+            f"401 熔断      : {'开启' if self.circuit_breaker_enabled else '关闭'}"
+            + (f"（阈值 {self.circuit_breaker_threshold} 次 / 冷却 "
+               f"{self.circuit_breaker_cooldown:g}s）" if self.circuit_breaker_enabled else ""),
         ]
 
 

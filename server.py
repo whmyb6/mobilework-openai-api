@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+import circuit_breaker as cb
 import detail_log
 import mw_upstream as upstream
 import openai_protocol as proto
@@ -368,15 +369,32 @@ class ApiHandlers:
         if on_model:
             on_model(model_repr)
 
+        breaker = cb.get_breaker()
+        if not breaker.permit():
+            # 熔断打开：快速失败，不压上游、不写详细日志（防风暴刷爆磁盘）。
+            # 标记 ctx 以让 _log_request 跳过 detailed log。
+            ctx = getattr(self, "_req_ctx", None)
+            if isinstance(ctx, dict):
+                ctx["circuit_open"] = True
+            return self._upstream_error(breaker.quick_fail_error())
+
         if norm["stream"]:
             return self._stream_response(payload, provider_id, model_id, endpoint)
 
-        result = upstream.chat(
-            payload,
-            provider_id=provider_id,
-            timeout=self.settings.upstream_timeout,
-            endpoint=endpoint,
-        )
+        try:
+            result = upstream.chat(
+                payload,
+                provider_id=provider_id,
+                timeout=self.settings.upstream_timeout,
+                endpoint=endpoint,
+            )
+        except upstream.ModelCallError as exc:
+            breaker.report_failure(auth_failure=getattr(exc, "http_status", None) in (401, 403))
+            raise
+        except upstream.UpstreamError:
+            breaker.report_failure(auth_failure=False)
+            raise
+        breaker.report_success()
         obj = proto.build_completion_with_hint(
             result, model_id=model_id, provider_id=provider_id
         )
@@ -403,7 +421,16 @@ class ApiHandlers:
             endpoint=endpoint,
         )
         # 预取首事件：若上游立即失败，可在发送响应头之前抛出，从而返回正确状态码
-        first_events, rest_iter = _peek(upstream_events)
+        breaker = cb.get_breaker()
+        try:
+            first_events, rest_iter = _peek(upstream_events)
+        except upstream.ModelCallError as exc:
+            breaker.report_failure(auth_failure=getattr(exc, "http_status", None) in (401, 403))
+            raise
+        except upstream.UpstreamError:
+            breaker.report_failure(auth_failure=False)
+            raise
+        breaker.report_success()
 
         def frames() -> Any:
             # 首块：role
@@ -855,7 +882,11 @@ class Handler(BaseHTTPRequestHandler):
             })
             # 大模型调用详细日志（按月分文件落盘到 logs/YYYY-MM.log），
             # 与主界面摘要行分离，不进入 GUI 日志窗口。
+            # 熔断快速失败（circuit_open）不写 detailed log，仅保留主界面摘要，
+            # 防止鉴权风暴期间刷爆磁盘。
             try:
+                if structured.get("circuit_open"):
+                    raise RuntimeError("circuit_open，跳过详细日志")
                 detail_log.write_detail(structured)
             except Exception:  # noqa: BLE001
                 pass
@@ -901,6 +932,10 @@ def build_settings(args: argparse.Namespace) -> Settings:
         detail_log_max_mb=base.detail_log_max_mb,
         detail_log_max_files=base.detail_log_max_files,
         detail_log_max_field=base.detail_log_max_field,
+        circuit_breaker_enabled=base.circuit_breaker_enabled,
+        circuit_breaker_threshold=base.circuit_breaker_threshold,
+        circuit_breaker_cooldown=base.circuit_breaker_cooldown,
+        circuit_breaker_half_open_limit=base.circuit_breaker_half_open_limit,
         cors_allow_origin="" if args.no_cors else base.cors_allow_origin,
         log_requests=base.log_requests,
     )
@@ -912,6 +947,20 @@ def apply_detail_log_config(settings: Settings) -> None:
         max_mb=settings.detail_log_max_mb,
         max_files=settings.detail_log_max_files,
         max_field=settings.detail_log_max_field,
+    )
+
+
+def apply_circuit_breaker_config(settings: Settings) -> None:
+    """用 Settings 初始化上游 401 熔断器（CLI/GUI 启动共用）。"""
+    cb.configure_breaker(
+        enabled=settings.circuit_breaker_enabled,
+        threshold=settings.circuit_breaker_threshold,
+        cooldown=settings.circuit_breaker_cooldown,
+        half_open_limit=settings.circuit_breaker_half_open_limit,
+        on_open=lambda n: log(
+            f"上游登录态失效熔断触发：连续 {n} 次 401/403，暂停调用上游 "
+            f"{settings.circuit_breaker_cooldown:g}s。"),
+        on_close=lambda: log("上游登录态恢复，熔断器闭合。"),
     )
 
 
@@ -961,6 +1010,7 @@ def create_server(args: argparse.Namespace) -> ThreadingHTTPServer:
     global SETTINGS  # noqa: PLW0603
     SETTINGS = build_settings(args)
     apply_detail_log_config(SETTINGS)
+    apply_circuit_breaker_config(SETTINGS)
     Handler.handlers = ApiHandlers(SETTINGS)
     return Server((SETTINGS.host, SETTINGS.port), Handler)
 
@@ -1037,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
     global SETTINGS  # noqa: PLW0603
     SETTINGS = build_settings(args)
     apply_detail_log_config(SETTINGS)
+    apply_circuit_breaker_config(SETTINGS)
     Handler.handlers = ApiHandlers(SETTINGS)
 
     if args.self_test:
