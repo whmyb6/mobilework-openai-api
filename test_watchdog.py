@@ -117,6 +117,9 @@ def test_unreachable_but_proc_exists_no_launch() -> None:
         def _auth_state(self) -> str:
             return "valid"  # 登录态有效
 
+        def _window_state(self) -> str:
+            return "main_window"  # v1.6.4：主窗口存在，健康
+
         def _launch_process(self) -> None:
             launched.append(True)
 
@@ -237,6 +240,9 @@ def test_unauthed_reports_but_no_restart() -> None:
 
         def _auth_state(self) -> str:
             return "unauthed"  # 无凭据探测的默认 401
+
+        def _window_state(self) -> str:
+            return "main_window"  # v1.6.4：主窗口存在，避免误判无窗口
 
         def _restart_process(self) -> None:
             restarts.append(1)
@@ -379,6 +385,9 @@ def test_auth_unreachable_no_action() -> None:
         def _auth_state(self) -> str:
             return "unreachable"  # 网络抖动：不算失效
 
+        def _window_state(self) -> str:
+            return "main_window"  # v1.6.4：主窗口存在，避免误判无窗口
+
         def _restart_process(self) -> None:
             restarts.append(1)
 
@@ -479,6 +488,104 @@ def test_mobilework_running_gbk_output() -> None:
     print("[PASS] 场景12：tasklist GBK 编码输出 → 进程检测正确")
 
 
+def test_candidate_ports_includes_port_file() -> None:
+    """场景 13（v1.6.4）：探测端口纳入端口文件的动态端口。"""
+    import mw_upstream as upstream
+
+    logs, sink = _collect_logs()
+    w = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        ports=(7820, 7821), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    original = upstream._read_port_file
+    upstream._read_port_file = lambda: 8899  # noqa: E731
+    try:
+        ports = w._candidate_ports()
+        assert 7820 in ports and 7821 in ports, f"候选端口缺失：{ports}"
+        assert 8899 in ports, f"端口文件动态端口应纳入探测：{ports}"
+    finally:
+        upstream._read_port_file = original
+    print("[PASS] 场景13：端口文件动态端口纳入探测")
+
+
+def test_no_window_proc_triggers_restart() -> None:
+    """场景 14（v1.6.4）：进程存在但无窗口（残留子进程）→ 判定失效并重启。"""
+    logs, sink = _collect_logs()
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return False
+
+        def _auth_state(self) -> str:
+            return "valid"
+
+        def _window_state(self) -> str:
+            return "no_window"  # Electron 崩溃残留子进程
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0, cooldown=5.0, ports=(7820,),
+        probe=_FakeProbe(alive=False), on_log=sink, max_restarts=3,
+    )
+    w._tick()
+    assert restarts, "进程存在但无窗口应触发重启"
+    reason_msgs = [m for lv, m in logs if "进程残留但无主窗口" in m]
+    assert reason_msgs, f"应记录无窗口失效原因：{logs}"
+    print("[PASS] 场景14：无窗口残留进程 → 触发重启")
+
+
+def test_install_wizard_triggers_restart() -> None:
+    """场景 15（v1.6.4）：卡在更新/安装向导 → 判定失效并重启。"""
+    logs, sink = _collect_logs()
+    restarts = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return False
+
+        def _auth_state(self) -> str:
+            return "valid"
+
+        def _window_state(self) -> str:
+            return "install_wizard"
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0, cooldown=5.0, ports=(7820,),
+        probe=_FakeProbe(alive=False), on_log=sink, max_restarts=3,
+    )
+    w._tick()
+    assert restarts, "卡在安装向导应触发重启"
+    reason_msgs = [m for lv, m in logs if "安装向导" in m]
+    assert reason_msgs, f"应记录安装向导原因：{logs}"
+    print("[PASS] 场景15：更新/安装向导 → 触发重启")
+
+
 if __name__ == "__main__":
     test_upstream_alive_no_action()
     test_unreachable_and_no_proc_launches()
@@ -492,5 +599,8 @@ if __name__ == "__main__":
     test_watch_off_does_not_start_thread()
     test_ping_auth_state_machine()
     test_mobilework_running_gbk_output()
+    test_candidate_ports_includes_port_file()
+    test_no_window_proc_triggers_restart()
+    test_install_wizard_triggers_restart()
     print("\nwatchdog 全部用例通过 ✔")
 

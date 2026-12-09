@@ -239,6 +239,13 @@ class MobileWorkWatcher:
 
         # 进程存在 → 判断是否为「卡死/会话失效」而非健康等待
         reason = self._diagnose_dead()
+        # v1.6.4：进程存在但无任何可见窗口（Electron 崩溃后子进程残留）也是失效，
+        # 旧逻辑会误判「健康等待」→ 永不拉起主进程，表现为「无法启动」。
+        if not reason:
+            wstate = self._window_state()
+            if wstate in ("no_window", "install_wizard"):
+                reason = ("进程残留但无主窗口" if wstate == "no_window"
+                          else "卡在更新/安装向导")
         if reason:
             self._log("warn", f"MobileWork 进程存在但判定为失效：{reason}")
             self._maybe_restart(reason)
@@ -274,10 +281,29 @@ class MobileWorkWatcher:
     # 探测与动作
     # ------------------------------------------------------------------
 
+    def _candidate_ports(self) -> tuple[int, ...]:
+        """探测端口 = 配置的候选端口 + 端口文件动态端口（去重、保序）。
+
+        v1.6.4：旧逻辑只探测 WATCH_FALLBACK_PORTS（7820-7823）。若 MobileWork
+        把模型代理端口写到端口文件且落在候选之外（客户端升级后换端口很容易
+        发生），看护会永远误判「端口不可达」→ 反复拉起/重启健康客户端，表现
+        为「无法启动」。现与 mw_upstream.discover_endpoint 对齐，把端口文件的
+        端口纳入探测，避免这类误判。
+        """
+        ports: list[int] = list(self.ports)
+        try:
+            import mw_upstream as upstream
+            file_port = upstream._read_port_file()
+            if file_port and file_port not in ports:
+                ports.append(file_port)
+        except Exception:  # noqa: BLE001
+            pass
+        return tuple(ports)
+
     def _upstream_alive(self) -> bool:
-        """任一候选端口可达即视为上游存活。"""
+        """任一候选端口（含端口文件动态端口）可达即视为上游存活。"""
         probe = self._probe or self._default_probe
-        for port in self.ports:
+        for port in self._candidate_ports():
             try:
                 if probe(port, 2.0):
                     return True
@@ -303,24 +329,53 @@ class MobileWorkWatcher:
             return "unreachable"
         return r.get("state", "unreachable")
 
-    def _mobilework_hung(self) -> bool:
-        """检测 MobileWork 主窗口是否处于未响应（Ghost）状态。
+    def _mobilework_pids(self) -> set[int]:
+        """返回所有 MobileWork.exe 进程的 PID 集合（v1.6.4）。
 
-        Windows 对未响应窗口会生成一个 "Ghost" 类兄弟窗口（标题含"未响应"）。
-        通过 ctypes 枚举顶层窗口判断。失败返回 False（保守：视为健康等待，
-        由端口探测与冷却兜底）。
+        Ghost 判定必须按 PID 归属，否则任意第三方程序的「未响应」窗口都会被
+        误判为 MobileWork 卡死 → 误杀健康客户端。用 tasklist /FO CSV 拿 PID。
         """
         exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if not exe_name.endswith(".exe"):
+            exe_name += ".exe"
+        pids: set[int] = set()
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {exe_name}",
+                 "/FO", "CSV", "/NH"],
+                capture_output=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            raw = (out.stdout or b"") + (out.stderr or b"")
+            text = raw.decode("gbk", errors="replace")
+            for line in text.splitlines():
+                # CSV: "MobileWork.exe","32548","Console","1","588,008 K"
+                m = re.search(r'"' + re.escape(exe_name) + r'",\s*"(\d+)"',
+                              line, re.IGNORECASE)
+                if m:
+                    pids.add(int(m.group(1)))
+        except Exception:  # noqa: BLE001
+            pass
+        return pids
+
+    def _mobilework_hung(self) -> bool:
+        """检测 MobileWork 主窗口是否未响应（Ghost）。
+
+        v1.6.4 修复：只认「窗口 PID 属于 MobileWork 进程集合」的 Ghost 窗口。
+        旧实现仅按标题关键字匹配，会把任何程序的「未响应」窗口误判为 MobileWork
+        卡死。若拿不到 PID 集合，保守返回 False（健康等待，由端口+冷却兜底）。
+
+        参考 mwctl.py 的 scan 逻辑：Ghost 窗口 class=Ghost、标题含「未响应」，
+        且其 PID 与 MobileWork 主进程 PID 一致。
+        """
+        pids = self._mobilework_pids()
+        if not pids:
+            return False
         try:
             import ctypes
             from ctypes import wintypes
 
             user32 = ctypes.windll.user32
-
-            class RECT(ctypes.Structure):
-                _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
-                            ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
-
             EnumWindows = user32.EnumWindows
             EnumWindowsProc = ctypes.WINFUNCTYPE(
                 ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
@@ -334,11 +389,9 @@ class MobileWorkWatcher:
             def _cb(hwnd: int, _lparam: int) -> bool:
                 pid = wintypes.DWORD()
                 GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if pid.value == 0:
+                # 关键：Ghost 窗口必须归属 MobileWork 进程
+                if pid.value not in pids:
                     return True
-                # 与 exe 进程名匹配（进程名 <-> PID 需逐层匹配；这里按窗口 PID
-                # 反向对 MobileWork 进程列表比对成本高，改用进程名兜底判断见
-                # _mobilework_hung_by_proc）
                 cls = ctypes.create_unicode_buffer(64)
                 GetClassNameW(hwnd, cls, 64)
                 if cls.value != "Ghost":
@@ -443,6 +496,8 @@ class MobileWorkWatcher:
     def _launch_process(self) -> None:
         """实际启动 MobileWork.exe（独立进程，不随本服务退出）。
 
+        v1.6.4：加 cwd=exe 所在目录。MobileWork 是 Electron 应用，启动时按相对
+        路径定位 resources/app.asar 等资源；cwd 不同曾导致拉起后主窗口不出现。
         独立方法便于测试注入：子类可覆写此方法而不真的起进程。
         """
         flags = 0
@@ -450,8 +505,10 @@ class MobileWorkWatcher:
             flags |= subprocess.CREATE_NEW_PROCESS_GROUP
         if hasattr(subprocess, "DETACHED_PROCESS"):
             flags |= subprocess.DETACHED_PROCESS
+        exe_dir = os.path.dirname(self.exe_path) or None
         self._proc = subprocess.Popen(
             [self.exe_path],
+            cwd=exe_dir,
             creationflags=flags,
             close_fds=True,
         )
@@ -477,8 +534,67 @@ class MobileWorkWatcher:
         time.sleep(1.0)
         self._launch_process()
 
+    def _window_state(self) -> str:
+        """识别 MobileWork 启动后停留的界面状态（v1.6.4）。
+
+        返回：
+          - "install_wizard"：更新/安装向导（class=#32770，标题含安装/MobileWork）
+          - "login_page"    ：主窗口存在但停在登录页
+          - "main_window"   ：主窗口存在（正常）
+          - "no_window"     ：无任何窗口（进程可能启动失败/已退出）
+          - "unknown"       ：无法判定（非 Windows 或探测异常）
+        """
+        pids = self._mobilework_pids()
+        if not pids:
+            return "no_window"
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            EnumWindows = user32.EnumWindows
+            EnumWindowsProc = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+            GetWindowThreadProcessId = user32.GetWindowThreadProcessId
+            GetClassNameW = user32.GetClassNameW
+            GetWindowTextW = user32.GetWindowTextW
+            IsWindowVisible = user32.IsWindowVisible
+
+            state: list[str] = ["no_window"]
+
+            def _cb(hwnd: int, _lparam: int) -> bool:
+                pid = wintypes.DWORD()
+                GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value not in pids or not IsWindowVisible(hwnd):
+                    return True
+                cls = ctypes.create_unicode_buffer(64)
+                GetClassNameW(hwnd, cls, 64)
+                title = ctypes.create_unicode_buffer(256)
+                GetWindowTextW(hwnd, title, 256)
+                t = title.value
+                # InstallShield 更新向导：class=#32770（标准对话框）
+                if cls.value == "#32770" and any(
+                        k in t for k in ("安装", "Install", "更新", "Setup", "MobileWork")):
+                    state[0] = "install_wizard"
+                    return False
+                # Electron 主窗口 class=Chrome_WidgetWin_*
+                if "Chrome_WidgetWin" in cls.value and "MobileWork" in t:
+                    state[0] = "main_window"
+                    return False
+                return True
+
+            EnumWindows(EnumWindowsProc(_cb), 0)
+            return state[0]
+        except Exception:  # noqa: BLE001
+            return "unknown"
+
     def _wait_ready_async(self) -> None:
-        """后台等待上游端口就绪（不影响主循环节奏）。"""
+        """后台等待上游端口就绪（不影响主循环节奏）。
+
+        v1.6.4：超时时做一次窗口状态诊断，区分「安装向导/登录页/进程退出」，
+        给出可操作的提示而非笼统告警——这是「无法启动 MobileWork」最常见的
+        根因（Electron 重启后弹更新向导或停在登录页，会话阻断模型通道）。
+        """
         def _waiter() -> None:
             deadline = time.time() + WATCH_READY_TIMEOUT
             while not self._stop_evt.is_set() and time.time() < deadline:
@@ -486,7 +602,25 @@ class MobileWorkWatcher:
                     self._log("info", "MobileWork 代理端口已就绪，上游链路恢复。")
                     return
                 self._stop_evt.wait(2.0)
-            self._log("warn", "等待 MobileWork 代理端口就绪超时，将在冷却期后再次尝试。")
+            # 超时：诊断当前界面状态
+            if not self._mobilework_running():
+                self._log("error", "等待上游就绪超时，且 MobileWork 进程已不存在——"
+                                   "启动可能失败，请检查 exe 路径或以手动双击方式确认错误信息。")
+                return
+            wstate = self._window_state()
+            if wstate == "install_wizard":
+                self._log("error", "等待上游就绪超时：检测到更新/安装向导窗口。"
+                                   "MobileWork 卡在安装流程，模型通道不会启动——"
+                                   "请在桌面完成安装向导（看护不会自动点击）。")
+            elif wstate == "no_window":
+                self._log("error", "等待上游就绪超时：MobileWork 进程存在但无可见窗口，"
+                                   "可能启动异常或崩溃残留。建议手动重启客户端。")
+            elif wstate == "main_window":
+                self._log("warn", "等待上游就绪超时：主窗口已打开但未登录或无会话。"
+                                   "请在 MobileWork 完成登录并打开任一会话（模型通道随会话启动）。")
+            else:
+                self._log("warn", "等待 MobileWork 代理端口就绪超时（状态未知），"
+                                   "将在冷却期后再次尝试。")
 
         threading.Thread(target=_waiter, daemon=True).start()
 
