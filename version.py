@@ -11,10 +11,10 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.0"
+__version__ = "1.6.2"
 
 #: 构建/发布日期（每次发布时更新）
-BUILD_DATE = "2026-12-04"
+BUILD_DATE = "2026-12-09"
 
 #: 版本阶段：dev（开发）/ alpha / beta / stable
 STAGE = "stable"
@@ -25,6 +25,31 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.6.2",
+        "date": "2026-12-09",
+        "changes": (
+            "修复 v1.6.1 配置未生效缺陷：detail_log_max_mb/detail_log_max_files/"
+            "detail_log_max_field 此前仅加入 settings.json 白名单，未真正应用到"
+            "日志模块。现 Settings 读取三项配置、服务启动（CLI/GUI 共用）调用 "
+            "detail_log.configure() 落地，并新增回归测试验证配置文件值可生效；"
+            "同时补上托盘「退出服务」路径的 detail_log.close()，避免句柄泄漏；"
+            "修复 test_gui_settings.py 未跟上设置面板新增 host 参数的历史遗留问题。"
+        ),
+    },
+    {
+        "version": "1.6.1",
+        "date": "2026-12-09",
+        "changes": (
+            "详细日志防膨胀：① 大小轮转——logs/YYYY-MM.log 单文件超 100MB（可配 "
+            "detail_log_max_mb）自动轮转为 .1/.2…，只保留最近 5 个（可配 "
+            "detail_log_max_files）最旧自动删除，杜绝无上限增长撑爆磁盘；"
+            "② 大字段截断——messages/response 等超长字段（超 2000 字符，可配 "
+            "detail_log_max_field）截断并附标记，避免单条记录巨大拖垮文件；"
+            "③ 补上退出时关闭日志句柄（GUI on_close 与 CLI finally 均调用 "
+            "detail_log.close()）。配置已入 settings.json 白名单。"
+        ),
+    },
     {
         "version": "1.6.0",
         "date": "2026-12-09",

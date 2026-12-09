@@ -898,8 +898,20 @@ def build_settings(args: argparse.Namespace) -> Settings:
         upstream_retries=base.upstream_retries,
         max_body_bytes=base.max_body_bytes,
         max_tokens_ceiling=base.max_tokens_ceiling,
+        detail_log_max_mb=base.detail_log_max_mb,
+        detail_log_max_files=base.detail_log_max_files,
+        detail_log_max_field=base.detail_log_max_field,
         cors_allow_origin="" if args.no_cors else base.cors_allow_origin,
         log_requests=base.log_requests,
+    )
+
+
+def apply_detail_log_config(settings: Settings) -> None:
+    """把 Settings 中的详细日志阈值应用到 detail_log 模块（CLI/GUI 共用）。"""
+    detail_log.configure(
+        max_mb=settings.detail_log_max_mb,
+        max_files=settings.detail_log_max_files,
+        max_field=settings.detail_log_max_field,
     )
 
 
@@ -948,6 +960,7 @@ def create_server(args: argparse.Namespace) -> ThreadingHTTPServer:
     """按参数构建并返回 HTTP 服务器（不启动服务循环）。"""
     global SETTINGS  # noqa: PLW0603
     SETTINGS = build_settings(args)
+    apply_detail_log_config(SETTINGS)
     Handler.handlers = ApiHandlers(SETTINGS)
     return Server((SETTINGS.host, SETTINGS.port), Handler)
 
@@ -1023,6 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
 
     global SETTINGS  # noqa: PLW0603
     SETTINGS = build_settings(args)
+    apply_detail_log_config(SETTINGS)
     Handler.handlers = ApiHandlers(SETTINGS)
 
     if args.self_test:
@@ -1038,6 +1052,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         stop_watchdog()
         httpd.server_close()
+        detail_log.close()
     return 0
 
 

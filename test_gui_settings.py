@@ -57,14 +57,16 @@ def main() -> int:
     config.config_dir = lambda: tmpdir  # type: ignore[assignment]
     config.invalidate_config_cache()
     try:
+        host_var = tk.StringVar(value="127.0.0.1")
         exe_var = tk.StringVar(value="D:/Smoke/MobileWork.exe")
         watch_var = tk.BooleanVar(value=True)
         iv = tk.StringVar(value="25")
         cv = tk.StringVar(value="120")
-        gui._save_settings(top, exe_var, watch_var, iv, cv, restart=False)
+        gui._save_settings(top, host_var, exe_var, watch_var, iv, cv, restart=False)
         p = tmpdir / "settings.json"
         import json
         data = json.loads(p.read_text(encoding="utf-8"))
+        assert data["host"] == "127.0.0.1", data
         assert data["mobilework_exe"] == "D:/Smoke/MobileWork.exe", data
         assert data["watch_interval"] == 25.0, data
         assert data["watch_cooldown"] == 120.0, data
@@ -73,7 +75,7 @@ def main() -> int:
         # 非法输入应被拒绝且不落盘
         bad_exe = tk.StringVar(value="")
         n_before = len(list(tmpdir.glob("settings.json")))
-        gui._save_settings(top, bad_exe, watch_var, iv, cv, restart=False)
+        gui._save_settings(top, host_var, bad_exe, watch_var, iv, cv, restart=False)
         print("[PASS] 空路径被拒绝（未抛异常）")
     finally:
         config.config_dir = orig_dir  # type: ignore[assignment]

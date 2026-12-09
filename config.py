@@ -36,6 +36,9 @@ PERSISTENT_KEYS: tuple[str, ...] = (
     "watch_auth_check",
     "watch_oidc_base",
     "watch_max_restarts",
+    "detail_log_max_mb",
+    "detail_log_max_files",
+    "detail_log_max_field",
 )
 
 
@@ -317,6 +320,21 @@ class Settings:
     max_tokens_ceiling: int = field(
         default_factory=lambda: _env_int("MW_MAX_TOKENS_CEILING", 262144, minimum=1)
     )
+    #: 详细日志单文件上限（MB）：环境变量 MW_DETAIL_LOG_MAX_MB > settings.json
+    detail_log_max_mb: float = field(
+        default_factory=lambda: _cfg_float(
+            "MW_DETAIL_LOG_MAX_MB", "detail_log_max_mb", 100.0, minimum=0.01)
+    )
+    #: 详细日志每个月份保留的文件总数（含主文件）：默认 5
+    detail_log_max_files: int = field(
+        default_factory=lambda: _cfg_int(
+            "MW_DETAIL_LOG_MAX_FILES", "detail_log_max_files", 5, minimum=1)
+    )
+    #: 详细日志单字段截断长度（字符）：默认 2000
+    detail_log_max_field: int = field(
+        default_factory=lambda: _cfg_int(
+            "MW_DETAIL_LOG_MAX_FIELD", "detail_log_max_field", 2000, minimum=100)
+    )
     #: 是否允许上游自签名/无证书场景（默认关闭）
     cors_allow_origin: str = field(
         default_factory=lambda: _env_str("MW_CORS_ALLOW_ORIGIN", "*")
@@ -345,6 +363,8 @@ class Settings:
             + ("" if config_path().exists() else "（尚未创建，可在界面「设置」中保存）"),
             f"请求体上限    : {self.max_body_bytes // 1024} KB",
             f"max_tokens 上限: {self.max_tokens_ceiling}",
+            f"详细日志轮转  : {self.detail_log_max_mb:g}MB × "
+            f"{self.detail_log_max_files} 个 / 字段 {self.detail_log_max_field} 字符",
         ]
 
 

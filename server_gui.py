@@ -1561,6 +1561,11 @@ class ServerGui:
                 self._logfh.close()
             except OSError:
                 pass
+        try:
+            import detail_log
+            detail_log.close()
+        except Exception:  # noqa: BLE001
+            pass
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
@@ -1589,6 +1594,11 @@ class ServerGui:
             if self.httpd and self.running:
                 self.httpd.shutdown()
                 self.httpd.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import detail_log
+            detail_log.close()
         except Exception:  # noqa: BLE001
             pass
         if self._logfh:
