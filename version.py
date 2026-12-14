@@ -11,10 +11,10 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.4"
+__version__ = "1.6.5"
 
 #: 构建/发布日期（每次发布时更新）
-BUILD_DATE = "2026-12-09"
+BUILD_DATE = "2026-12-14"
 
 #: 版本阶段：dev（开发）/ alpha / beta / stable
 STAGE = "stable"
@@ -25,6 +25,20 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.6.5",
+        "date": "2026-12-14",
+        "changes": (
+            "修复服务自动拉起主程序『进程存在但无主窗口/无 7820 端口』的问题："
+            "① 启动前先清理残留 MobileWork 实例并等待进程真正退出（最长 10s），"
+            "清理陈旧 Electron 单实例锁；进程卡住不退出时放弃本轮拉起，避免多个"
+            "无窗口实例互锁。② Windows 拉起改用 ShellExecute（explorer.exe 转交），"
+            "与手工双击行为一致，移除 DETACHED_PROCESS/CREATE_NEW_PROCESS_GROUP，"
+            "避免继承 PyInstaller 打包环境变量导致 Electron 卡在启动链。"
+            "③ 重启不再固定 sleep 1s，改为轮询确认进程退出；④ 顺手修复 GUI 启动"
+            "退出期 ValueError 噪音。新增 4 项看护回归测试（共 19 场景）。"
+        ),
+    },
     {
         "version": "1.6.4",
         "date": "2026-12-09",

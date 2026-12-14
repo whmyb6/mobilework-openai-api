@@ -1246,7 +1246,7 @@ class ServerGui:
     def _start_worker(self) -> None:
         try:
             self.httpd = srv.create_server(self.args)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.bus.push("error", f"启动失败（端口可能被占用）：{exc}")
             self.root.after(0, lambda: self.state_var.set("服务：启动失败"))
             return

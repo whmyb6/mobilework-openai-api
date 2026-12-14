@@ -57,6 +57,9 @@ DEFAULT_MOBILEWORK_EXE = r"D:\Program Files\MobileWork\MobileWork.exe"
 WATCH_FALLBACK_PORTS: tuple[int, ...] = (7820, 7821, 7822, 7823)
 #: 拉起 MobileWork.exe 后，等待代理端口就绪的最长时间（秒）
 WATCH_READY_TIMEOUT: float = 90.0
+#: 重启/拉起前等待残留 MobileWork 进程退出的最长时间（秒）
+#: v1.6.5：进程未退干净就启动新实例，会触发客户端单实例互锁（无窗口、无端口）。
+STALE_EXIT_WAIT: float = 10.0
 
 #: OIDC 心跳端点（登录态金标准，与 mobilework-relogin 的 mwctl 一致）
 PING_PATH = "/mw2yunxi/rbacmgr/api/gm/client/ping"
@@ -457,6 +460,8 @@ class MobileWorkWatcher:
             if not self._is_exe_present():
                 self._log("warn", f"MobileWork.exe 不存在（{self.exe_path}），无法自动拉起。")
                 return
+            if not self._cleanup_before_launch():
+                return
             try:
                 self._log("info", f"自动拉起 MobileWork.exe：{self.exe_path}")
                 self._launch_process()
@@ -493,19 +498,76 @@ class MobileWorkWatcher:
             return False
         return True
 
+    def _wait_processes_gone(self, timeout: float = STALE_EXIT_WAIT) -> bool:
+        """等待所有 MobileWork.exe 进程真正退出（v1.6.5）。
+
+        仅调用 taskkill 后固定 sleep 1 秒并不可靠：Electron 的子进程/单实例锁
+        可能晚于 1 秒释放，此时新实例会进入「等待旧窗口」互锁，永远不出主窗口。
+        """
+        deadline = time.time() + max(0.0, timeout)
+        while time.time() < deadline:
+            if not self._mobilework_pids():
+                return True
+            self._stop_evt.wait(0.5)
+        return not self._mobilework_pids()
+
+    def _cleanup_before_launch(self) -> bool:
+        """拉起前清理残留实例与陈旧的 Electron 锁（v1.6.5）。
+
+        只在确认没有 MobileWork 进程时做启动，避免新实例与旧实例互锁。
+        返回 False 表示本轮放弃拉起（等下一轮冷却后再试）。
+        """
+        pids = self._mobilework_pids()
+        if pids:
+            self._log("warn", f"启动前发现 {len(pids)} 个残留 MobileWork 进程，先清理。")
+            exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if not exe_name.endswith(".exe"):
+                exe_name += ".exe"
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", exe_name],
+                    capture_output=True, text=True, timeout=15,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._log("warn", f"清理残留进程异常：{type(exc).__name__}: {exc}")
+            if not self._wait_processes_gone():
+                self._log("error", "残留 MobileWork 进程未能退出，放弃本轮拉起，"
+                                   "避免多实例互锁导致主窗口永不出现。")
+                return False
+        # 进程全部退出后清理 Electron 单实例锁文件（0 字节，仅为互斥标记）
+        lock = os.path.join(
+            os.path.expanduser("~"), ".mobilework", "electron", "lockfile")
+        try:
+            if os.path.isfile(lock):
+                os.remove(lock)
+                self._log("info", "已清理陈旧的单实例锁文件。")
+        except OSError as exc:  # noqa: BLE001
+            self._log("warn", f"清理单实例锁失败（忽略）：{exc}")
+        return True
+
     def _launch_process(self) -> None:
         """实际启动 MobileWork.exe（独立进程，不随本服务退出）。
 
-        v1.6.4：加 cwd=exe 所在目录。MobileWork 是 Electron 应用，启动时按相对
-        路径定位 resources/app.asar 等资源；cwd 不同曾导致拉起后主窗口不出现。
-        独立方法便于测试注入：子类可覆写此方法而不真的起进程。
+        v1.6.5：Windows 改用 ShellExecute（explorer.exe 转交）启动，与用户双击
+        行为一致；旧版 DETACHED_PROCESS/CREATE_NEW_PROCESS_GROUP + 继承 PyInstaller
+        环境变量的方式会让 Electron 卡在启动链、只留后台进程不出主窗口。
+        非 Windows 或 ShellExecute 失败时回退到普通 Popen（不使用 DETACHED）。
         """
+        exe_dir = os.path.dirname(self.exe_path) or None
+        if os.name == "nt":
+            try:
+                self._proc = subprocess.Popen(
+                    ["explorer.exe", self.exe_path],
+                    cwd=exe_dir,
+                    close_fds=True,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._log("warn", f"ShellExecute 启动失败，回退普通启动：{exc}")
         flags = 0
         if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
             flags |= subprocess.CREATE_NEW_PROCESS_GROUP
-        if hasattr(subprocess, "DETACHED_PROCESS"):
-            flags |= subprocess.DETACHED_PROCESS
-        exe_dir = os.path.dirname(self.exe_path) or None
         self._proc = subprocess.Popen(
             [self.exe_path],
             cwd=exe_dir,
@@ -514,12 +576,7 @@ class MobileWorkWatcher:
         )
 
     def _restart_process(self) -> None:
-        """终止现有 MobileWork 进程并重新拉起。
-
-        终止用 taskkill /PID（按进程名精确匹配，避免误杀）；终止后等待 1 秒
-        让端口释放，再调用 _launch_process 重启。
-        独立方法便于测试注入。
-        """
+        """终止现有 MobileWork 进程并重新拉起（v1.6.5：等进程真正退出）。"""
         exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
         if not exe_name.endswith(".exe"):
             exe_name += ".exe"
@@ -531,7 +588,8 @@ class MobileWorkWatcher:
             )
         except Exception as exc:  # noqa: BLE001
             self._log("warn", f"taskkill 终止 MobileWork 异常：{type(exc).__name__}: {exc}")
-        time.sleep(1.0)
+        if not self._wait_processes_gone():
+            raise RuntimeError("残留 MobileWork 进程未退出，取消重启以避免多实例互锁")
         self._launch_process()
 
     def _window_state(self) -> str:

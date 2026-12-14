@@ -586,6 +586,119 @@ def test_install_wizard_triggers_restart() -> None:
     print("[PASS] 场景15：更新/安装向导 → 触发重启")
 
 
+def test_launch_uses_shell_execute() -> None:
+    """场景 16（v1.6.5）：Windows 拉起走 ShellExecute，与手工双击一致。"""
+    logs, sink = _collect_logs()
+    w = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        ports=(7820,), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    calls = []
+
+    class _FakePopen:
+        def __init__(self, args, **kw):
+            calls.append((args, kw))
+
+    original = wd.subprocess.Popen
+    wd.subprocess.Popen = _FakePopen  # type: ignore[assignment]
+    try:
+        w._launch_process()
+    finally:
+        wd.subprocess.Popen = original
+    assert calls and calls[0][0][0].lower() == "explorer.exe", f"应使用 ShellExecute：{calls}"
+    assert "DETACHED_PROCESS" not in calls[0][1].get("creationflags", 0).__str__(), calls
+    print("[PASS] 场景16：拉起走 ShellExecute（explorer.exe）")
+
+
+def test_launch_fallback_has_no_detached_flag() -> None:
+    """场景 17（v1.6.5）：回退 Popen 不再使用 DETACHED_PROCESS。"""
+    logs, sink = _collect_logs()
+    w = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        ports=(7820,), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    calls = []
+
+    class _FakePopen:
+        def __init__(self, args, **kw):
+            calls.append((args, kw))
+
+    original_popen = wd.subprocess.Popen
+    original_name = wd.os.name
+    wd.subprocess.Popen = _FakePopen  # type: ignore[assignment]
+    wd.os.name = "posix"
+    try:
+        w._launch_process()
+    finally:
+        wd.subprocess.Popen = original_popen
+        wd.os.name = original_name
+    flags = calls[0][1].get("creationflags", 0)
+    detached = getattr(wd.subprocess, "DETACHED_PROCESS", 0)
+    assert not (flags & detached), f"回退启动不应带 DETACHED_PROCESS：{flags}"
+    print("[PASS] 场景17：回退启动不带 DETACHED_PROCESS")
+
+
+def test_cleanup_waits_for_stale_processes() -> None:
+    """场景 18（v1.6.5）：残留进程未退出时放弃本轮拉起，避免互锁。"""
+    logs, sink = _collect_logs()
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self._pids = [{1234}, set()]
+
+        def _mobilework_pids(self):
+            return self._pids.pop(0) if len(self._pids) > 1 else self._pids[0]
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        ports=(7820,), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    cmds = []
+    original_run = wd.subprocess.run
+    original_isfile = wd.os.path.isfile
+    wd.subprocess.run = lambda cmd, **kw: cmds.append(cmd) or None  # type: ignore[assignment]
+    wd.os.path.isfile = lambda p: False  # type: ignore[assignment]
+    try:
+        ok = w._cleanup_before_launch()
+    finally:
+        wd.subprocess.run = original_run
+        wd.os.path.isfile = original_isfile
+    assert ok, f"残留进程退出后应允许拉起：{logs}"
+    assert cmds and cmds[0][:2] == ["taskkill", "/F"], f"应清理残留进程：{cmds}"
+    print("[PASS] 场景18：残留进程清理并等待退出")
+
+
+def test_restart_aborts_if_processes_stuck() -> None:
+    """场景 19（v1.6.5）：残留进程无法退出时不启动新实例。"""
+    logs, sink = _collect_logs()
+    launched = []
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _mobilework_pids(self):
+            return {9999}
+
+        def _launch_process(self) -> None:
+            launched.append(True)
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        ports=(7820,), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    original_run = wd.subprocess.run
+    wd.subprocess.run = lambda cmd, **kw: None  # type: ignore[assignment]
+    try:
+        try:
+            w._restart_process()
+            raised = False
+        except RuntimeError:
+            raised = True
+    finally:
+        wd.subprocess.run = original_run
+    assert raised and not launched, "残留进程卡死时必须取消重启"
+    print("[PASS] 场景19：残留进程卡死 → 取消重启，避免互锁")
+
+
 if __name__ == "__main__":
     test_upstream_alive_no_action()
     test_unreachable_and_no_proc_launches()
@@ -602,5 +715,9 @@ if __name__ == "__main__":
     test_candidate_ports_includes_port_file()
     test_no_window_proc_triggers_restart()
     test_install_wizard_triggers_restart()
+    test_launch_uses_shell_execute()
+    test_launch_fallback_has_no_detached_flag()
+    test_cleanup_waits_for_stale_processes()
+    test_restart_aborts_if_processes_stuck()
     print("\nwatchdog 全部用例通过 ✔")
 
