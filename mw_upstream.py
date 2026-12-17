@@ -198,10 +198,14 @@ def _read_port_file() -> int | None:
 
 
 def probe_port(port: int, timeout: float = 2.0) -> bool:
-    """探测端口是否有 HTTP 服务在监听。
+    """探测端口是否有 HTTP 服务在监听（浅层判活）。
 
     代理根路径对 GET 返回 404，因此以「能拿到 HTTP 响应」为存活判据，
     只要不是连接被拒即视为存活。
+
+    注意（v1.6.7）：判活「端口能回 404」不足以证明模型通道可用。上游
+    「半死」时端口仍在监听、能回 404，但 chat 请求会卡死/超时，此时所有
+    业务请求都会 503。看护需改用 probe_chat 做深度判活（见 P0 修复）。
     """
     req = urllib.request.Request(f"http://127.0.0.1:{port}/", method="GET")
     try:
@@ -210,6 +214,41 @@ def probe_port(port: int, timeout: float = 2.0) -> bool:
     except urllib.error.HTTPError:
         return True  # 有响应即存活（404 也算）
     except (urllib.error.URLError, socket.timeout, OSError):
+        return False
+
+
+def probe_chat(port: int, timeout: float = 8.0) -> bool:
+    """深度判活：对指定端口真正发一次最小 chat 请求（v1.6.7 / P0）。
+
+    与 probe_port（根路径 GET，404 也算活）不同，本函数走一次真实模型调用，
+    能识别「端口在监听但模型通道卡死 / 会话失效」的半死状态——这正是本次
+    网关大面积 503 而看护却不重启的根因。
+
+    - 用 providers[0] 的默认模型，max_tokens 取 64（对齐 health()），content=ping；
+    - 只探测传入端口（不走 discover_endpoint，避免探测期间端口漂移）；
+    - 任何异常 / 超时 / HTTP 错误一律返回 False，绝不抛出（看护线程不能因探测异常退出）。
+    """
+    try:
+        providers = load_providers()
+    except Exception:  # noqa: BLE001
+        return False
+    probe = providers[0] if providers else None
+    provider_id = probe.provider_id if probe else DEFAULT_PROVIDER
+    model = probe.default_model if probe else DEFAULT_MODEL
+    ep = Endpoint(port, f"http://127.0.0.1:{port}", "deep-probe")
+    try:
+        chat(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 64,
+            },
+            provider_id=provider_id,
+            timeout=timeout,
+            endpoint=ep,
+        )
+        return True
+    except Exception:  # noqa: BLE001
         return False
 
 

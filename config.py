@@ -392,9 +392,10 @@ class Settings:
             f"max_tokens 上限: {self.max_tokens_ceiling}",
             f"详细日志轮转  : {self.detail_log_max_mb:g}MB × "
             f"{self.detail_log_max_files} 个 / 字段 {self.detail_log_max_field} 字符",
-            f"401 熔断      : {'开启' if self.circuit_breaker_enabled else '关闭'}"
+            f"上游熔断      : {'开启' if self.circuit_breaker_enabled else '关闭'}"
             + (f"（阈值 {self.circuit_breaker_threshold} 次 / 冷却 "
-               f"{self.circuit_breaker_cooldown:g}s）" if self.circuit_breaker_enabled else ""),
+               f"{self.circuit_breaker_cooldown:g}s；覆盖 401 与代理不可达）"
+               if self.circuit_breaker_enabled else ""),
         ]
 
 

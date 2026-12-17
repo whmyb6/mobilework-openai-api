@@ -699,6 +699,117 @@ def test_restart_aborts_if_processes_stuck() -> None:
     print("[PASS] 场景19：残留进程卡死 → 取消重启，避免互锁")
 
 
+def test_half_dead_port_ok_but_chat_fails_restarts() -> None:
+    """场景 20（v1.6.7 / P0）：端口可达但模型通道卡死（半死）→ 连续深度失败达阈值触发重启。
+
+    这是 2026-12-16 「网关大面积 503、看护却不救」的根因回归：旧逻辑用
+    probe_port（能回 404 即活）判活，半死状态被误判健康、永不重启。
+    新逻辑叠加深度 chat 探测，连续 N 次失败即判定半死并重启。
+    """
+    logs, sink = _collect_logs()
+    restarts = []
+    # 端口常通（假探测 alive=True），但深度 chat 探测恒失败
+    probe = _FakeProbe(alive=True)
+    deep_probe = _FakeProbe(alive=False)
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _mobilework_hung(self) -> bool:
+            return False  # 关键：窗口/Ghost 正常，旧逻辑会判「健康等待」
+
+        def _auth_state(self) -> str:
+            return "valid"  # 登录态也正常
+
+        def _window_state(self) -> str:
+            return "main_window"  # 主窗口正常，旧逻辑必然漏判半死
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0, cooldown=5.0, ports=(7820,),
+        probe=probe, on_log=sink, restart_on_hung=True,
+        deep_check=True, deep_probe=deep_probe, deep_fail_threshold=3, max_restarts=3,
+    )
+    # 前两次失败：未达阈值，仍观察，不重启
+    w._tick()
+    w._tick()
+    assert not restarts, "未达阈值（2/3）时不应重启"
+    # 第三次失败：达阈值，判定半死 → 重启
+    w._tick()
+    assert restarts, "连续 3 次深度探测失败（半死）必须触发重启"
+    half_msgs = [m for lv, m in logs if "半死" in m and "模型通道卡死" in m]
+    assert half_msgs, f"应记录半死判定日志：{logs}"
+    print("[PASS] 场景20：端口可达但模型通道卡死 → 连续失败达阈值触发重启")
+
+
+def test_deep_probe_transient_failure_no_restart() -> None:
+    """场景 21（v1.6.7 / P0）：深度探测单次失败（抖动）不误杀健康客户端。"""
+    logs, sink = _collect_logs()
+    restarts = []
+
+    class _FlakyDeepProbe:
+        """第 2 次失败一次，其余成功。"""
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, port, timeout=8.0):
+            self.calls += 1
+            return self.calls != 2
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+        def _mobilework_running(self) -> bool:
+            return True
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0, cooldown=5.0, ports=(7820,),
+        probe=_FakeProbe(alive=True), on_log=sink,
+        deep_check=True, deep_probe=_FlakyDeepProbe(), deep_fail_threshold=3,
+    )
+    for _ in range(6):
+        w._tick()
+    assert not restarts, f"深度探测偶发失败不应重启（连续失败未达阈值）：{logs}"
+    print("[PASS] 场景21：深度探测偶发失败（抖动）不误杀")
+
+
+def test_deep_check_disabled_uses_port_only() -> None:
+    """场景 22（v1.6.7 / P0）：关闭深度判活时退回纯端口判活（向后兼容）。"""
+    logs, sink = _collect_logs()
+    deep = _FakeProbe(alive=False)
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _is_exe_present(self) -> bool:
+            return True
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        interval=1.0, cooldown=5.0, ports=(7820,),
+        probe=_FakeProbe(alive=True), on_log=sink,
+        deep_check=False, deep_probe=deep, deep_fail_threshold=1,
+    )
+    w._tick()
+    assert deep.calls == 0, "关闭深度判活时不应发起深度探测"
+    launch_msgs = [m for lv, m in logs if "自动拉起" in m]
+    assert not launch_msgs, f"端口可达即视为健康，不应拉起：{logs}"
+    print("[PASS] 场景22：关闭深度判活 → 仅端口判活（兼容）")
+
+
 if __name__ == "__main__":
     test_upstream_alive_no_action()
     test_unreachable_and_no_proc_launches()
@@ -719,5 +830,8 @@ if __name__ == "__main__":
     test_launch_fallback_has_no_detached_flag()
     test_cleanup_waits_for_stale_processes()
     test_restart_aborts_if_processes_stuck()
+    test_half_dead_port_ok_but_chat_fails_restarts()
+    test_deep_probe_transient_failure_no_restart()
+    test_deep_check_disabled_uses_port_only()
     print("\nwatchdog 全部用例通过 ✔")
 

@@ -362,7 +362,6 @@ class ApiHandlers:
         provider_id = norm["provider"]
         model_id = norm["model"]
         payload = norm["payload"]
-        endpoint = upstream.discover_endpoint(explicit_port=self.settings.upstream_port)
 
         # 记录调用时的模型信息（供日志展示）
         model_repr = f"{provider_id}/{model_id}" if "/" not in model_id else model_id
@@ -370,6 +369,8 @@ class ApiHandlers:
             on_model(model_repr)
 
         breaker = cb.get_breaker()
+        # v1.6.7 / P1：熔断检查必须在 discover_endpoint 之前。旧逻辑先探测端口
+        # （4 端口 ×2s 慢探测）再检查熔断，熔断期间仍需等待探测、放大延迟。
         if not breaker.permit():
             # 熔断打开：快速失败，不压上游、不写详细日志（防风暴刷爆磁盘）。
             # 标记 ctx 以让 _log_request 跳过 detailed log。
@@ -377,6 +378,17 @@ class ApiHandlers:
             if isinstance(ctx, dict):
                 ctx["circuit_open"] = True
             return self._upstream_error(breaker.quick_fail_error())
+
+        try:
+            endpoint = upstream.discover_endpoint(explicit_port=self.settings.upstream_port)
+        except upstream.ClientNotRunningError as exc:
+            # v1.6.7 / P1：上游不可达（client_not_running）也计入熔断，防止半死
+            # 状态下所有调用方反复慢探测、大面积 503 却无熔断介入。
+            breaker.report_failure(auth_failure=False, unavailable_failure=True)
+            raise
+        except upstream.UpstreamError as exc:
+            breaker.report_failure(auth_failure=False)
+            raise
 
         if norm["stream"]:
             return self._stream_response(payload, provider_id, model_id, endpoint)
@@ -390,6 +402,10 @@ class ApiHandlers:
             )
         except upstream.ModelCallError as exc:
             breaker.report_failure(auth_failure=getattr(exc, "http_status", None) in (401, 403))
+            raise
+        except upstream.ClientNotRunningError as exc:
+            # v1.6.7 / P1：连接失败/上游不可达（含半死超时映射）计入熔断
+            breaker.report_failure(auth_failure=False, unavailable_failure=True)
             raise
         except upstream.UpstreamError:
             breaker.report_failure(auth_failure=False)
@@ -426,6 +442,10 @@ class ApiHandlers:
             first_events, rest_iter = _peek(upstream_events)
         except upstream.ModelCallError as exc:
             breaker.report_failure(auth_failure=getattr(exc, "http_status", None) in (401, 403))
+            raise
+        except upstream.ClientNotRunningError as exc:
+            # v1.6.7 / P1：流式首事件预取阶段的上游不可达同样计入熔断
+            breaker.report_failure(auth_failure=False, unavailable_failure=True)
             raise
         except upstream.UpstreamError:
             breaker.report_failure(auth_failure=False)
@@ -958,9 +978,9 @@ def apply_circuit_breaker_config(settings: Settings) -> None:
         cooldown=settings.circuit_breaker_cooldown,
         half_open_limit=settings.circuit_breaker_half_open_limit,
         on_open=lambda n: log(
-            f"上游登录态失效熔断触发：连续 {n} 次 401/403，暂停调用上游 "
-            f"{settings.circuit_breaker_cooldown:g}s。"),
-        on_close=lambda: log("上游登录态恢复，熔断器闭合。"),
+            f"上游熔断触发：连续 {n} 次失败（401/403 登录失效或 client_not_running "
+            f"代理不可达），暂停调用上游 {settings.circuit_breaker_cooldown:g}s。"),
+        on_close=lambda: log("上游恢复，熔断器闭合。"),
     )
 
 

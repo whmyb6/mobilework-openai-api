@@ -61,6 +61,12 @@ WATCH_READY_TIMEOUT: float = 90.0
 #: v1.6.5：进程未退干净就启动新实例，会触发客户端单实例互锁（无窗口、无端口）。
 STALE_EXIT_WAIT: float = 10.0
 
+#: v1.6.7：轻量 chat 探测的超时（秒）。用来识别「端口可连但模型通道卡死」的半死状态。
+#: 远小于业务 upstream_timeout（默认300s），避免看护线程被一次卡死请求拖垮。
+DEEP_PROBE_TIMEOUT: float = 8.0
+#: v1.6.7：连续多少次深度探测失败才判定上游「半死」（避免单次抖动误杀健康客户端）。
+DEEP_FAIL_THRESHOLD: int = 3
+
 #: OIDC 心跳端点（登录态金标准，与 mobilework-relogin 的 mwctl 一致）
 PING_PATH = "/mw2yunxi/rbacmgr/api/gm/client/ping"
 #: 运行时可读的环境文件（含 OIDC_BASE_URL / CMCC_BASE）
@@ -161,6 +167,9 @@ class MobileWorkWatcher:
         auth_check: bool = True,
         oidc_base: str | None = None,
         max_restarts: int = 3,
+        deep_check: bool = True,
+        deep_probe: Callable[[int, float], bool] | None = None,
+        deep_fail_threshold: int = DEEP_FAIL_THRESHOLD,
     ) -> None:
         self.watch = watch
         self.exe_path = exe_path
@@ -168,6 +177,11 @@ class MobileWorkWatcher:
         self.cooldown = max(5.0, float(cooldown))
         self.ports = ports or WATCH_FALLBACK_PORTS
         self._probe = probe
+        # v1.6.7 / P0：深度判活（真发 chat 请求），识别端口可连但模型通道卡死的半死状态。
+        self.deep_check = deep_check
+        self._deep_probe = deep_probe
+        self.deep_fail_threshold = max(1, int(deep_fail_threshold))
+        self._deep_fail_count = 0  # 连续深度探测失败计数（半死需连续 N 次）
         self.on_log = on_log or _default_log
         self.restart_on_hung = restart_on_hung
         self.auth_check = auth_check
@@ -229,12 +243,44 @@ class MobileWorkWatcher:
             self._stop_evt.wait(self.interval)
 
     def _tick(self) -> None:
-        if self._upstream_alive():
-            # 通道健康：任何「失效中」的连续计数都应复位
+        reachable_port = self._reachable_port()
+
+        # v1.6.7 / P0：深度判活。端口可达只代表「有 HTTP 服务在听」（404 也算），
+        # 上游半死时端口仍可连、但真实 chat 请求会卡死，导致业务全 503。这里在
+        # 端口可达时再发一次最小 chat 探测，连续 N 次失败才判定半死，避免抖动误杀。
+        half_dead = False
+        if reachable_port is not None and self.deep_check:
+            if self._deep_probe_ok(reachable_port):
+                self._deep_fail_count = 0
+            else:
+                self._deep_fail_count += 1
+                if self._deep_fail_count >= self.deep_fail_threshold:
+                    half_dead = True
+                else:
+                    self._log("info", f"端口可达但模型通道探测失败 "
+                                      f"({self._deep_fail_count}/{self.deep_fail_threshold})，继续观察。")
+
+        if reachable_port is not None and not half_dead:
+            # 通道健康（或深度探测偶发失败未达阈值）：复位「失效中」的连续计数。
+            # 注意：端口恢复即清零（保持既有语义），深度偶发失败不清零重启计数。
             if self._restart_count:
                 self._log("info", f"上游已恢复，连续重启计数清零（原 {self._restart_count} 次）。")
                 self._restart_count = 0
             return
+
+        if half_dead:
+            # 半死：端口在听但模型通道连续探测失败。此时进程/Ghost/窗口都可能「正常」，
+            # 旧逻辑会误判健康等待 → 永不重启（本次故障根因）。必须显式作为重启理由。
+            reason = (f"端口可达但模型通道卡死：连续 {self._deep_fail_count} 次深度 chat 探测失败"
+                      f"（阈值 {self.deep_fail_threshold}）")
+            self._log("warn", f"检测到上游半死：{reason}")
+            if self._mobilework_running():
+                self._maybe_restart(reason)
+            else:
+                self._maybe_launch()
+            return
+
+        # 端口不可达（原有逻辑）：先判断进程是否还在。
         self._log("info", "检测到 MobileWork 代理端口不可达（客户端可能已退出/卡死）。")
         if not self._mobilework_running():
             self._maybe_launch()
@@ -303,22 +349,50 @@ class MobileWorkWatcher:
             pass
         return tuple(ports)
 
-    def _upstream_alive(self) -> bool:
-        """任一候选端口（含端口文件动态端口）可达即视为上游存活。"""
+    def _reachable_port(self) -> int | None:
+        """返回第一个「浅层可达」的候选端口（含端口文件动态端口），无则 None。
+
+        浅层判活沿用 probe_port（端口能回 404 也算），仅用于定位活跃端口；
+        真正的可用性判定由 _tick 的深度探测完成（v1.6.7 / P0）。
+        """
         probe = self._probe or self._default_probe
         for port in self._candidate_ports():
             try:
                 if probe(port, 2.0):
-                    return True
+                    return port
             except Exception:  # noqa: BLE001
                 continue
-        return False
+        return None
+
+    def _upstream_alive(self) -> bool:
+        """浅层存活判定：任一候选端口可达即为 True（兼容 _wait_ready_async）。
+
+        注意：主循环 _tick 自 v1.6.7 起不再直接用它判健康，而是叠加深度探测；
+        本方法保留供「等待端口就绪」等只需浅层判定的场景与旧测试使用。
+        """
+        return self._reachable_port() is not None
+
+    def _deep_probe_ok(self, port: int) -> bool:
+        """深度判活：对指定端口发一次最小 chat 请求，确认模型通道真正可用。"""
+        probe = self._deep_probe or self._default_deep_probe
+        try:
+            return bool(probe(port, DEEP_PROBE_TIMEOUT))
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _default_probe(port: int, timeout: float) -> bool:
         try:
             import mw_upstream as upstream
             return upstream.probe_port(port, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _default_deep_probe(port: int, timeout: float) -> bool:
+        try:
+            import mw_upstream as upstream
+            return upstream.probe_chat(port, timeout=timeout)
         except Exception:  # noqa: BLE001
             return False
 

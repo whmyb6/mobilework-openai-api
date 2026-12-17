@@ -60,6 +60,38 @@ class TestCircuitBreaker(unittest.TestCase):
         self.assertFalse(b.is_open)
         self.assertEqual(b.snapshot()["fail_count"], 0)
 
+    def test_unavailable_failure_counts_and_opens(self):
+        """v1.6.7 / P1：client_not_running（上游不可达/半死）累计并触发熔断。"""
+        c = _Clock()
+        b = cb.AuthCircuitBreaker(enabled=True, threshold=3, cooldown=10.0,
+                                  half_open_limit=1, now=c)
+        b.report_failure(auth_failure=False, unavailable_failure=True)
+        b.report_failure(auth_failure=False, unavailable_failure=True)
+        self.assertFalse(b.is_open)  # 未达阈值
+        b.report_failure(auth_failure=False, unavailable_failure=True)
+        self.assertEqual(b.snapshot()["state"], "open")
+        self.assertFalse(b.permit())  # 熔断期间快速失败
+
+    def test_mixed_auth_and_unavailable_counts(self):
+        """v1.6.7 / P1：401 与 client_not_running 混合失败共同累计。"""
+        c = _Clock()
+        b = cb.AuthCircuitBreaker(enabled=True, threshold=3, cooldown=10.0,
+                                  half_open_limit=1, now=c)
+        b.report_failure(auth_failure=True)
+        b.report_failure(auth_failure=False, unavailable_failure=True)
+        b.report_failure(auth_failure=False, unavailable_failure=True)
+        self.assertEqual(b.snapshot()["state"], "open")
+
+    def test_general_upstream_error_still_not_counted(self):
+        """v1.6.7 / P1：非鉴权、非不可用的 general 错误（如 502）仍不累计。"""
+        c = _Clock()
+        b = cb.AuthCircuitBreaker(enabled=True, threshold=3, cooldown=10.0,
+                                  half_open_limit=1, now=c)
+        for _ in range(10):
+            b.report_failure(auth_failure=False, unavailable_failure=False)
+        self.assertFalse(b.is_open)
+        self.assertEqual(b.snapshot()["fail_count"], 0)
+
     def test_threshold_opens_and_permits_denied(self):
         c = _Clock()
         b = cb.AuthCircuitBreaker(enabled=True, threshold=3, cooldown=10.0,

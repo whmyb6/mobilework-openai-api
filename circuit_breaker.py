@@ -14,8 +14,12 @@
   失败 → 回到 OPEN 重新计时。
 
 设计要点：
-- 仅针对**登录态失效（401/403）**触发；其它错误（502/503/500）不触发熔断，
-  避免把瞬时抖动变成故障拦截。
+- 针对两类失败触发熔断（v1.6.7 扩展）：
+  1. 登录态失效（401/403）—— auth_failure；
+  2. 上游不可用 client_not_running（端口不可达/连接失败/半死超时）——
+     unavailable_failure。半死时端口可连但 chat 卡死，若不熔断，所有
+     调用方反复慢探测、大面积 503（2026-12-16 故障即此情形）。
+  其它错误（502/500 等general 上游错误）不触发熔断，避免瞬时抖动被拦截。
 - 线程安全（Lock）；所有时间用 wall clock，进程内单例。
 - 熔断期间快速失败的异常类型：UpstreamError(http_status=503,
   error_type="auth_circuit_open")，客户端可感知为"暂时不可用"。
@@ -130,10 +134,18 @@ class AuthCircuitBreaker:
             elif self.state == "closed":
                 self._fail_count = 0
 
-    def report_failure(self, *, auth_failure: bool) -> None:
+    def report_failure(
+        self, *, auth_failure: bool, unavailable_failure: bool = False
+    ) -> None:
         """上游调用失败上报。
 
-        :param auth_failure: 是否为登录态失效（401/403）。仅该类型会计入熔断计数。
+        v1.6.7 / P1：除登录态失效(401/403)外，新增「上游不可用」
+        （client_not_running：端口不可达/连接失败/半死超时）也计入熔断计数，
+        防止半死状态下所有调用方反复慢探测、大面积 503 却无熔断介入。
+        瞬时 502/500 等general 上游错误仍不累计，避免抖动误触发。
+
+        :param auth_failure: 是否为登录态失效（401/403）。
+        :param unavailable_failure: 是否为上游不可用（client_not_running）。
         """
         if not self.enabled:
             return
@@ -144,8 +156,8 @@ class AuthCircuitBreaker:
                 return
             if self.state != "closed":
                 return
-            if not auth_failure:
-                # 非鉴权失败不累计（避免 502 抖动误触发）
+            if not (auth_failure or unavailable_failure):
+                # 非鉴权、非上游不可用的失败不累计（避免 502 抖动误触发）
                 return
             self._fail_count += 1
             if self._fail_count >= self.threshold:
@@ -176,8 +188,8 @@ class AuthCircuitBreaker:
     def quick_fail_error(self) -> CircuitOpenError:
         """构造熔断快速失败错误（供调用方直接抛出）。"""
         return CircuitOpenError(
-            "上游登录态已失效（熔断中）：MobileWork 客户端会话过期或未登录。"
-            "请检查客户端登录状态；服务将在冷却后自动恢复。"
+            "上游已熔断：MobileWork 模型通道连续失败（登录态失效或代理不可达）。"
+            "请检查客户端登录状态与模型代理；服务将在冷却后半开探测并自动恢复。"
         )
 
 
