@@ -14,12 +14,67 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# ---------------------------------------------------------------------------
+# onefile 解包目录自迁移（v1.6.6）
+# ---------------------------------------------------------------------------
+# PyInstaller onefile 的 _MEIxxxxxx 解包目录由 bootloader 在启动阶段决定。
+# 写死 --runtime-tmpdir 绝对路径 → exe 移动后不跟随；写相对路径 → 按 CWD 解析，
+# 开机自启(CWD=System32)时会启动失败；6.22.3 无 %EXEDIR% 占位符。
+# 方案：不写死路径，启动时若发现解包目录不在 <exe目录>\system-temp 下，就带着
+# TMP/TEMP 指向该目录重新拉起自己一次，让 bootloader 在新位置解包。
+_TMPDIR_NAME = "system-temp"
+_REEXEC_ENV = "_MWAPI_REEXEC"
+_PYI_INHERIT_VARS = (
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_ARCHIVE_FILE",
+)
+
+
+def _runtime_tmpdir_ok(meipass: str | None, exe: str) -> bool:
+    """当前解包目录是否已位于 <exe 目录>\\system-temp 下。"""
+    if not meipass:
+        return True
+    try:
+        target = (Path(exe).resolve().parent / _TMPDIR_NAME).resolve()
+        return Path(meipass).resolve().parent == target
+    except Exception:
+        return False
+
+
+def _relocate_runtime_tmpdir() -> None:
+    """让 onefile 解包目录随 exe 移动；失败时静默就地继续，不阻断启动。"""
+    if not getattr(sys, "frozen", False) or not hasattr(sys, "_MEIPASS"):
+        return
+    exe = sys.executable
+    if _runtime_tmpdir_ok(getattr(sys, "_MEIPASS", None), exe):
+        return
+    if os.environ.get(_REEXEC_ENV) == "1":
+        return
+    try:
+        tmpdir = Path(exe).resolve().parent / _TMPDIR_NAME
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["TMP"] = str(tmpdir)
+        env["TEMP"] = str(tmpdir)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        env[_REEXEC_ENV] = "1"
+        for k in _PYI_INHERIT_VARS:
+            env.pop(k, None)
+        subprocess.Popen([exe, *sys.argv[1:]], env=env, close_fds=True)
+        os._exit(0)
+    except Exception:
+        return
+
 
 def main() -> int:
+    _relocate_runtime_tmpdir()  # 必须在任何副作用（建目录/起服务）之前
     parser = argparse.ArgumentParser(
         prog="mobilework-openai-api",
         description="MobileWork OpenAI 兼容服务（GUI 托盘版）")

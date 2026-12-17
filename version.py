@@ -11,10 +11,10 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.5"
+__version__ = "1.6.6"
 
 #: 构建/发布日期（每次发布时更新）
-BUILD_DATE = "2026-12-14"
+BUILD_DATE = "2026-12-17"
 
 #: 版本阶段：dev（开发）/ alpha / beta / stable
 STAGE = "stable"
@@ -25,6 +25,18 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.6.6",
+        "date": "2026-12-17",
+        "changes": (
+            "onefile 解包临时目录改为随 exe 移动：入口 launcher.py 启动时检测 "
+            "_MEIPASS，若不在 <exe目录>\\system-temp 下，则带 TMP/TEMP 指向该目录"
+            "重新拉起自身一次（PYINSTALLER_RESET_ENVIRONMENT=1 并清理 _PYI 继承变量），"
+            "让 bootloader 在 exe 同级 system-temp 下解包。避免写死绝对路径导致 exe "
+            "移动后临时目录不跟随、或相对路径在开机自启(CWD=System32)时启动失败；"
+            "迁移失败静默就地继续，不阻断启动。packaging.spec 仍不写死 runtime_tmpdir。"
+        ),
+    },
     {
         "version": "1.6.5",
         "date": "2026-12-14",
