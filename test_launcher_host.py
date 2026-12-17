@@ -106,5 +106,48 @@ class LauncherHostFrozenTest(unittest.TestCase):
         self.assertEqual(data.get("host"), "0.0.0.0")
 
 
+class RelocationTest(unittest.TestCase):
+    """v1.6.8：system-temp 自迁移判定与子进程脱离标志。"""
+
+    def test_runtime_tmpdir_ok_accepts_none(self):
+        """非 onefile / 无 _MEIPASS 时视为无需迁移。"""
+        self.assertTrue(launcher._runtime_tmpdir_ok(None, r"D:\app\a.exe"))
+
+    def test_runtime_tmpdir_ok_under_system_temp(self):
+        """解包目录已在 exe 同级 system-temp 下 → 无需迁移。"""
+        exe = r"D:\app\a.exe"
+        mei = r"D:\app\system-temp\_MEI00001"
+        self.assertTrue(launcher._runtime_tmpdir_ok(mei, exe))
+
+    def test_runtime_tmpdir_ok_rejects_system_temp(self):
+        """解包目录在系统临时目录（非 exe 同级）→ 需要迁移。"""
+        self.assertFalse(
+            launcher._runtime_tmpdir_ok(r"C:\Temp\_MEI00001", r"D:\app\a.exe"))
+
+    def test_reexec_flags_detach_on_windows(self):
+        """v1.6.8 关键回归：Windows 下自迁移子进程须脱离进程组与控制台。
+
+        否则父进程 os._exit(0) 后，外层 shell 退出会回收子进程，
+        导致 8788 服务几分钟后消失（手机端 connect ECONNREFUSED）。
+        """
+        import subprocess
+        if os.name != "nt":
+            self.skipTest("仅 Windows 适用")
+        flags = launcher._reexec_creationflags()
+        self.assertTrue(flags & subprocess.CREATE_NEW_PROCESS_GROUP,
+                        "必须脱离父进程组，避免 shell 退出被回收")
+        self.assertTrue(flags & subprocess.DETACHED_PROCESS,
+                        "必须脱离父控制台，保证常驻服务独立存活")
+
+    def test_reexec_flags_zero_on_non_windows(self):
+        """非 Windows 平台不设置进程创建标志（这些常量不存在）。"""
+        orig = launcher.os.name
+        try:
+            launcher.os.name = "posix"
+            self.assertEqual(launcher._reexec_creationflags(), 0)
+        finally:
+            launcher.os.name = orig
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

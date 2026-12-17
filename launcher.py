@@ -48,6 +48,25 @@ def _runtime_tmpdir_ok(meipass: str | None, exe: str) -> bool:
         return False
 
 
+def _reexec_creationflags() -> int:
+    """自迁移重新拉起子进程时使用的创建标志。
+
+    v1.6.8：早期版本用裸 Popen，重拉起的子进程继承父级（任务计划/终端/
+    后台 shell）的进程组与控制台；父进程 os._exit(0) 后，一旦外层 shell
+    或启动端的会话结束，子进程会被一并回收，表现为 8788 服务"过几分钟
+    就消失"、手机端 connect ECONNREFUSED。Windows 下显式脱离进程组与
+    控制台，使服务进程独立于启动它的 shell 存活（与本程序是常驻 GUI
+    服务、不需要控制台 stdin/stdout 的场景一致）。
+    抽成纯函数便于回归测试断言，不实际启动进程。
+    """
+    if os.name != "nt":
+        return 0
+    flags = 0
+    flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
+    return flags
+
+
 def _relocate_runtime_tmpdir() -> None:
     """让 onefile 解包目录随 exe 移动；失败时静默就地继续，不阻断启动。"""
     if not getattr(sys, "frozen", False) or not hasattr(sys, "_MEIPASS"):
@@ -67,7 +86,10 @@ def _relocate_runtime_tmpdir() -> None:
         env[_REEXEC_ENV] = "1"
         for k in _PYI_INHERIT_VARS:
             env.pop(k, None)
-        subprocess.Popen([exe, *sys.argv[1:]], env=env, close_fds=True)
+        subprocess.Popen(
+            [exe, *sys.argv[1:]], env=env, close_fds=True,
+            creationflags=_reexec_creationflags(),
+        )
         os._exit(0)
     except Exception:
         return

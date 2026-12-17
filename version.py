@@ -11,7 +11,7 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.7"
+__version__ = "1.6.8"
 
 #: 构建/发布日期（每次发布时更新）
 BUILD_DATE = "2026-12-17"
@@ -25,6 +25,19 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.6.8",
+        "date": "2026-12-17",
+        "changes": (
+            "修复『8788 服务启动后几分钟消失、手机端 connect ECONNREFUSED』回归。"
+            "根因：v1.6.6 引入的 system-temp 解包自迁移用裸 subprocess.Popen 重新拉起"
+            "子进程，未指定脱离标志，子进程继承父级（后台 shell/终端/任务计划）的"
+            "进程组与控制台；父进程 os._exit(0) 后，外层 shell 或启动会话结束时把"
+            "子进程一并回收，导致服务空窗、手机连不上。修复：launcher 自迁移 Popen "
+            "在 Windows 下加 CREATE_NEW_PROCESS_GROUP|DETACHED_PROCESS，使常驻服务"
+            "脱离启动它的 shell 独立存活；抽 _reexec_creationflags 纯函数并补测试。"
+        ),
+    },
     {
         "version": "1.6.7",
         "date": "2026-12-17",
