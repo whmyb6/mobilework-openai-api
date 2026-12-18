@@ -27,6 +27,7 @@ a = Analysis(
         "PIL",
         "PIL.Image",
         "win32ctypes.core",
+        "single_instance",
     ],
     hookspath=[],
     hooksconfig={},

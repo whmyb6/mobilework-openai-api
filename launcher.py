@@ -21,6 +21,61 @@ from pathlib import Path
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ---------------------------------------------------------------------------
+# 单实例守卫（v1.6.9）
+# ---------------------------------------------------------------------------
+# 同一端口只允许一个服务实例；重复启动时弹出提示窗口后退出。
+# 判定顺序：先 HTTP 预检（早于 PyInstaller 自迁移，避免重复解包残留临时目录），
+# 再抢命名互斥量（原子，覆盖并发双击）；两者都不通过即提示并退出。
+_PORT_DEFAULT = 8788
+
+
+def _default_port(argv: list[str] | None = None) -> int:
+    """从命令行参数里预解析端口（--port / --port=），失败回落 8788。"""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    for i, tok in enumerate(tokens):
+        if tok == "--port" and i + 1 < len(tokens):
+            try:
+                return int(tokens[i + 1])
+            except ValueError:
+                return _PORT_DEFAULT
+        if tok.startswith("--port="):
+            try:
+                return int(tok.split("=", 1)[1])
+            except ValueError:
+                return _PORT_DEFAULT
+    return _PORT_DEFAULT
+
+
+def _precheck_running(port: int) -> bool:
+    """启动前 HTTP 预检：同端口已有本服务在响应 → 弹提示返回 True。
+
+    放在自迁移之前：重复启动不必再解包一份临时目录。
+    """
+    import single_instance as si
+
+    if not si.is_service_running(port):
+        return False
+    si.show_already_running(port)
+    return True
+
+
+def _acquire_instance_lock(port: int) -> bool:
+    """抢命名互斥量：成功返回 True；已被其它实例持有则弹提示返回 False。
+
+    放在自迁移之后：真正要常驻的进程才持锁（自迁移父进程立刻 os._exit(0)，
+    不持有互斥量，避免误伤它拉起的子进程）。
+    """
+    import single_instance as si
+
+    lock = si.try_acquire(port)
+    if lock is None:
+        si.show_already_running(port)
+        return False
+    si._HELD[int(port)] = lock
+    return True
+
+
+# ---------------------------------------------------------------------------
 # onefile 解包目录自迁移（v1.6.6）
 # ---------------------------------------------------------------------------
 # PyInstaller onefile 的 _MEIxxxxxx 解包目录由 bootloader 在启动阶段决定。
@@ -96,7 +151,16 @@ def _relocate_runtime_tmpdir() -> None:
 
 
 def main() -> int:
+    # 单实例守卫（v1.6.9）：同一端口只允许一个实例，重复启动弹提示后退出。
+    # 两步判定：① 自迁移前先 HTTP 预检（重复启动不再二次解包）；
+    # ② 自迁移后抢命名互斥量（并发双击只放行一个，由操作系统保证原子性）。
+    # --self-test 为诊断入口，不参与单实例限制。
+    is_gui_run = "--self-test" not in sys.argv[1:]
+    if is_gui_run and _precheck_running(_default_port()):
+        return 0
     _relocate_runtime_tmpdir()  # 必须在任何副作用（建目录/起服务）之前
+    if is_gui_run and not _acquire_instance_lock(_default_port()):
+        return 0
     parser = argparse.ArgumentParser(
         prog="mobilework-openai-api",
         description="MobileWork OpenAI 兼容服务（GUI 托盘版）")
