@@ -30,6 +30,10 @@ PERSISTENT_KEYS: tuple[str, ...] = (
     "watch_interval",
     "watch_cooldown",
     "upstream_port",
+    "upstream_mode",
+    "host_port",
+    "host_admin_port",
+    "host_data_dir",
     "upstream_timeout",
     "upstream_retries",
     "watch_restart_on_hung",
@@ -265,6 +269,32 @@ class Settings:
             _cfg_int("MOBILEWORK_PROXY_PORT", "upstream_port", 0, minimum=1) or None
         )
     )
+    # -- 上游来源（原生 MobileWork / 自建 MWProxyHost）--------------------
+    #: 上游来源：
+    #:   "native" = 原生 MobileWork 客户端（7820 端口文件自动发现，默认，行为不变）
+    #:   "host"   = 自建 MWProxyHost_v0.3.2 模型签名代理宿主（独立登录态）
+    #: 环境变量 MW_UPSTREAM_MODE 优先于 settings.json 的 upstream_mode。
+    upstream_mode: str = field(
+        default_factory=lambda: (
+            _cfg_str("MW_UPSTREAM_MODE", "upstream_mode", "native").strip().lower()
+            or "native"
+        )
+    )
+    #: 自建宿主代理端口（MWProxyHost_v0.3.2 默认 7821）
+    host_port: int = field(
+        default_factory=lambda: _cfg_int("MW_HOST_PORT", "host_port", 7821, minimum=1)
+    )
+    #: 自建宿主控制面端口（/status 探活，默认 3031）
+    host_admin_port: int = field(
+        default_factory=lambda: _cfg_int(
+            "MW_HOST_ADMIN_PORT", "host_admin_port", 3031, minimum=1)
+    )
+    #: 自建宿主数据目录（端口文件 <dataDir>/model-proxy-port，默认 ~/.mobilework-host）
+    host_data_dir: str = field(
+        default_factory=lambda: (
+            _cfg_str("MW_HOST_DATA_DIR", "host_data_dir", "~/.mobilework-host")
+        )
+    )
     #: 上游调用失败的最大重试次数（仅对连接类瞬时错误重试）
     upstream_retries: int = field(
         default_factory=lambda: _cfg_int(
@@ -369,6 +399,11 @@ class Settings:
     log_requests: bool = field(default_factory=lambda: _env_bool("MW_LOG_REQUESTS", True))
 
     @property
+    def is_host_mode(self) -> bool:
+        """当前上游来源是否为自建 MWProxyHost（upstream_mode=host）。"""
+        return self.upstream_mode.strip().lower() == "host"
+
+    @property
     def auth_enabled(self) -> bool:
         """是否真正执行令牌校验。"""
         return bool(self.api_keys) and self.require_auth
@@ -379,8 +414,15 @@ class Settings:
             f"监听地址      : http://{self.host}:{self.port}",
             f"鉴权          : {'开启' if self.auth_enabled else '关闭'}"
             + (f"（已配置 {len(self.api_keys)} 个令牌）" if self.api_keys else "（未配置令牌）"),
+            f"上游来源      : "
+            + ("自建 MWProxyHost（独立登录态）"
+               + f" 端口 {self.host_port} / 控制面 {self.host_admin_port} / 数据目录 {self.host_data_dir}"
+               if self.is_host_mode else
+               "原生 MobileWork 客户端（端口文件自动发现）"),
             f"上游超时      : {self.upstream_timeout:g}s",
-            f"上游端口      : {'自动发现' if self.upstream_port is None else self.upstream_port}",
+            f"上游端口      : " + (
+                str(self.host_port) if self.is_host_mode else
+                ('自动发现' if self.upstream_port is None else str(self.upstream_port))),
             f"上游重试      : {self.upstream_retries}",
             f"看护 MobileWork: {'开启' if self.watch_mobilework else '关闭'}"
             + ("" if self.watch_mobilework else "（不改行为）"),

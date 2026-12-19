@@ -287,6 +287,8 @@ class ApiHandlers:
             "server": SERVER_NAME,
             "version": SERVER_VERSION,
             "full_version": SERVER_FULL_VERSION,
+            "upstream_mode": self.settings.upstream_mode,
+            "upstream_source": ("host" if self.settings.is_host_mode else "native"),
             "upstream": info,
         }
         return self._json(body, 200 if info.get("ok") else 503)
@@ -939,13 +941,17 @@ def build_settings(args: argparse.Namespace) -> Settings:
     base = Settings()
     host = args.host or base.host
     port = args.port or base.port
-    return Settings(
+    settings = Settings(
         host=host,
         port=port,
         api_keys=base.api_keys,
         require_auth=base.require_auth or bool(args.require_auth),
         upstream_timeout=base.upstream_timeout,
         upstream_port=base.upstream_port,
+        upstream_mode=base.upstream_mode,
+        host_port=base.host_port,
+        host_admin_port=base.host_admin_port,
+        host_data_dir=base.host_data_dir,
         upstream_retries=base.upstream_retries,
         max_body_bytes=base.max_body_bytes,
         max_tokens_ceiling=base.max_tokens_ceiling,
@@ -958,6 +964,58 @@ def build_settings(args: argparse.Namespace) -> Settings:
         circuit_breaker_half_open_limit=base.circuit_breaker_half_open_limit,
         cors_allow_origin="" if args.no_cors else base.cors_allow_origin,
         log_requests=base.log_requests,
+    )
+    apply_upstream_config(settings)
+    return settings
+
+
+def build_upstream_watcher(settings: Settings) -> dict[str, Any]:
+    """构造看护（watchdog）参数（v1.7.0，供 start_watchdog / 测试共用）。
+
+    - native 模式：watch=settings.watch_mobilework，端口取显式 upstream_port 或
+      7820..7823 回退，拉起 MobileWork.exe；
+    - host 模式：看护关闭（watch=False，不拉起原生客户端），只把候选端口限定为
+      自建宿主端口 host_port，避免把原生客户端 7820 当成上游。
+    """
+    if settings.is_host_mode:
+        return {
+            "watch": False,
+            "exe_path": settings.mobilework_exe,
+            "interval": settings.watch_interval,
+            "cooldown": settings.watch_cooldown,
+            "ports": (int(settings.host_port),),
+            "restart_on_hung": False,
+            "auth_check": False,
+            "oidc_base": None,
+            "max_restarts": settings.watch_max_restarts,
+        }
+    ports = ((settings.upstream_port,) if getattr(settings, "upstream_port", None)
+             else (7820, 7821, 7822, 7823))
+    return {
+        "watch": bool(settings.watch_mobilework),
+        "exe_path": settings.mobilework_exe,
+        "interval": settings.watch_interval,
+        "cooldown": settings.watch_cooldown,
+        "ports": ports,
+        "restart_on_hung": settings.watch_restart_on_hung,
+        "auth_check": settings.watch_auth_check,
+        "oidc_base": settings.watch_oidc_base or None,
+        "max_restarts": settings.watch_max_restarts,
+    }
+
+
+def apply_upstream_config(settings: Settings) -> None:
+    """把「上游来源」设置（native / host）应用到 mw_upstream 模块。
+
+    v1.7.0：GUI 设置里选择「原生 MobileWork」或「自建 MWProxyHost_v0.3.2」后，
+    由这里同步端口文件 / providers.jsonc / 候选端口 / 控制面地址。
+    幂等：可在每次 build_settings / 重启服务时重复调用。
+    """
+    upstream.set_upstream_mode(
+        settings.upstream_mode,
+        host_port=settings.host_port,
+        host_admin_port=settings.host_admin_port,
+        host_data_dir=settings.host_data_dir,
     )
 
 
@@ -1062,18 +1120,18 @@ def start_watchdog(settings: Settings) -> object:
     try:
         import watchdog as wd
 
+        kw = build_upstream_watcher(settings)
         watcher = wd.MobileWorkWatcher(
-            watch=settings.watch_mobilework,
-            exe_path=settings.mobilework_exe,
-            interval=settings.watch_interval,
-            cooldown=settings.watch_cooldown,
-            ports=getattr(settings, "upstream_port", None) and (settings.upstream_port,)
-            or wd.WATCH_FALLBACK_PORTS,
+            watch=kw["watch"],
+            exe_path=kw["exe_path"],
+            interval=kw["interval"],
+            cooldown=kw["cooldown"],
+            ports=kw["ports"],
             on_log=lambda level, msg: log(f"看护: {msg}", level=level),
-            restart_on_hung=settings.watch_restart_on_hung,
-            auth_check=settings.watch_auth_check,
-            oidc_base=settings.watch_oidc_base or None,
-            max_restarts=settings.watch_max_restarts,
+            restart_on_hung=kw["restart_on_hung"],
+            auth_check=kw["auth_check"],
+            oidc_base=kw["oidc_base"],
+            max_restarts=kw["max_restarts"],
         )
         watcher.start()
         _WATCHER = watcher

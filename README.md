@@ -169,6 +169,10 @@ curl http://127.0.0.1:8788/v1/chat/completions \
 | `MW_REQUIRE_AUTH` | `false` | 是否强制校验令牌 |
 | `MOBILEWORK_TIMEOUT` | `300` | 上游请求超时（秒） |
 | `MOBILEWORK_PROXY_PORT` | 自动发现 | 显式指定上游端口 |
+| `MW_UPSTREAM_MODE` | `native` | 上游来源：`native`=原生 MobileWork 客户端（7820 自动发现）；`host`=自建 MWProxyHost_v0.3.2（独立登录态） |
+| `MW_HOST_PORT` | `7821` | 自建宿主模型代理端口（host 模式生效） |
+| `MW_HOST_ADMIN_PORT` | `3031` | 自建宿主控制面端口（`/status` 探活，host 模式生效） |
+| `MW_HOST_DATA_DIR` | `~/.mobilework-host` | 自建宿主数据目录（端口文件 / providers.jsonc 所在） |
 | `MOBILEWORK_HOME` | `%USERPROFILE%\.mobilework` | MobileWork 数据目录 |
 | `MW_MAX_BODY_BYTES` | `8388608` | 请求体上限（字节） |
 | `MW_MAX_TOKENS_CEILING` | `262144` | `max_tokens` 上限 |
@@ -176,6 +180,20 @@ curl http://127.0.0.1:8788/v1/chat/completions \
 | `MW_LOG_REQUESTS` | `true` | 是否打印访问日志 |
 
 命令行参数（`--host` / `--port` / `--require-auth` / `--no-cors`）优先级高于环境变量。
+
+### 上游来源切换（v1.7.0，GUI「设置」面板）
+
+设置 →「上游来源（模型通道）」单选：
+
+| 模式 | 说明 | 端口文件 / providers.jsonc | 看护 |
+| --- | --- | --- | --- |
+| 原生 MobileWork（默认） | 走本机 MobileWork 客户端内置模型代理 | `~/.mobilework/model-proxy-port`（回退 7820..7823） | 按「看护」设置自动拉起 MobileWork.exe |
+| 自建 MWProxyHost_v0.3.2 | 走独立登录态的 MWProxyHost 宿主（不依赖原生客户端） | `<host_data_dir>/model-proxy-port`（默认 `~/.mobilework-host`，端口 7821） | 自动停用（不拉起原生客户端） |
+
+宿主参数可在设置面板填写：宿主端口（默认 7821）、控制面端口（默认 3031，`/status` 探活）、宿主数据目录（默认 `~/.mobilework-host`）；
+面板实时显示端口文件是否存在、providers.jsonc 是否齐全、宿主是否就绪及登录态。
+保存写入 `settings.json`（`upstream_mode` / `host_port` / `host_admin_port` / `host_data_dir`），
+重启服务后生效。`/health` 返回 `upstream_mode` 与 `upstream.mode`，便于外部判断当前上游来源。
 
 ---
 

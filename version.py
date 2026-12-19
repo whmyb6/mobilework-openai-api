@@ -11,10 +11,10 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.6.9"
+__version__ = "1.7.0"
 
 #: 构建/发布日期（每次发布时更新）
-BUILD_DATE = "2026-12-18"
+BUILD_DATE = "2026-12-19"
 
 #: 版本阶段：dev（开发）/ alpha / beta / stable
 STAGE = "stable"
@@ -25,6 +25,26 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.7.0",
+        "date": "2026-12-19",
+        "changes": (
+            "新增「上游来源」设置（设置面板单选项）：可在 ① 原生 MobileWork 客户端"
+            "（~/.mobilework/model-proxy-port 自动发现，7820..7823 回退，默认，行为不变）"
+            "与 ② 自建 MWProxyHost_v0.3.2（独立登录态，端口默认 7821、控制面 3031、"
+            "数据目录 ~/.mobilework-host）之间切换。实现：config.py 新增 "
+            "upstream_mode / host_port / host_admin_port / host_data_dir（环境变量 "
+            "MW_UPSTREAM_MODE / MW_HOST_PORT / MW_HOST_ADMIN_PORT / MW_HOST_DATA_DIR 优先，"
+            "settings.json 持久化）；mw_upstream.py 新增 set_upstream_mode / "
+            "current_upstream_target / host_status（宿主 /status 探活，带 5s 缓存），"
+            "按模式切换 PORT_FILE / PROVIDERS_FILE / OFFICIAL_PROVIDERS_FILE / FALLBACK_PORTS，"
+            "health() 返回 mode 与 host 状态；server.py 新增 apply_upstream_config / "
+            "build_upstream_watcher（host 模式关闭看护、不拉起原生 MobileWork.exe），"
+            "/health 返回 upstream_mode；server_gui.py 设置面板加入「上游来源」单选、"
+            "宿主端口/控制面端口/数据目录输入与实时状态（端口文件/providers.jsonc/宿主在线/账号/"
+            "登录态/模型数）。"
+        ),
+    },
     {
         "version": "1.6.9",
         "date": "2026-12-18",

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -35,6 +36,30 @@ OFFICIAL_PROVIDERS_FILE: Path = MOBILEWORK_HOME / "official-providers.json"
 
 #: 端口探测失败时的候选回退列表
 FALLBACK_PORTS: tuple[int, ...] = (7820, 7821, 7822, 7823)
+
+# ---------------------------------------------------------------------------
+# 上游来源（v1.7.0）：原生 MobileWork 客户端 / 自建 MWProxyHost 宿主
+# ---------------------------------------------------------------------------
+# 原生模式（native，默认）：端口文件 ~/.mobilework/model-proxy-port，回退 7820..7823。
+# 宿主编模式（host，MWProxyHost_v0.3.2）：独立登录态，默认端口 7821，端口文件
+#   <host_data_dir>/model-proxy-port（默认 ~/.mobilework-host/model-proxy-port），
+#   providers.jsonc 亦位于宿主数据目录；控制面 http://127.0.0.1:<admin_port>/status
+#   可判断宿主是否真正就绪（running/ready/hasOfficialToken）。
+# 两套状态互不影响：切换模式只改本模块的模块级路径与端口指向，不改动原客户端的
+#   数据目录（~/.mobilework）也不写任何客户端文件。
+
+UPSTREAM_MODE_NATIVE = "native"
+UPSTREAM_MODE_HOST = "host"
+
+#: 自建 MWProxyHost_v0.3.2 默认端口与数据目录
+HOST_DEFAULT_PORT = 7821
+HOST_DEFAULT_ADMIN_PORT = 3031
+HOST_DEFAULT_DATA_DIR = "~/.mobilework-host"
+HOST_NAME = "MWProxyHost"
+
+#: 宿主控制面 /status 缓存（避免每个请求都打控制面）
+_HOST_STATUS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_HOST_STATUS_TTL = 5.0
 
 #: 默认服务商与模型（由 mw-auto 自动路由）
 DEFAULT_PROVIDER = "mw-auto"
@@ -185,6 +210,80 @@ def strip_jsonc(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 上游来源模式（v1.7.0）
+# ---------------------------------------------------------------------------
+
+
+def set_upstream_mode(
+    mode: str = UPSTREAM_MODE_NATIVE,
+    *,
+    host_port: int = HOST_DEFAULT_PORT,
+    host_admin_port: int = HOST_DEFAULT_ADMIN_PORT,
+    host_data_dir: str = HOST_DEFAULT_DATA_DIR,
+) -> dict[str, Any]:
+    """切换上游来源并同步模块级路径/端口常量。
+
+    幂等、线程安全（模块级赋值，GIL 原子）。切换后：
+      - native：PORT_FILE/PROVIDERS_FILE/OFFICIAL_PROVIDERS_FILE 指回 ~/.mobilework，
+        候选回退端口 7820..7823；
+      - host：三者指向宿主数据目录（默认 ~/.mobilework-host），候选回退端口为
+        host_port（默认 7821）。
+    返回当前生效的指向摘要（便于日志/健康检查展示）。
+    """
+    global PORT_FILE, PROVIDERS_FILE, OFFICIAL_PROVIDERS_FILE, FALLBACK_PORTS  # noqa: PLW0603
+    global _MODE, _HOST_PORT, _HOST_ADMIN_PORT, _HOST_DATA_DIR  # noqa: PLW0603
+    normalized = (mode or UPSTREAM_MODE_NATIVE).strip().lower()
+    if normalized not in (UPSTREAM_MODE_NATIVE, UPSTREAM_MODE_HOST):
+        normalized = UPSTREAM_MODE_NATIVE
+    _MODE = normalized
+    _HOST_PORT = int(host_port or HOST_DEFAULT_PORT)
+    _HOST_ADMIN_PORT = int(host_admin_port or HOST_DEFAULT_ADMIN_PORT)
+    _HOST_DATA_DIR = str(host_data_dir or HOST_DEFAULT_DATA_DIR)
+    _HOST_STATUS_CACHE["ts"] = 0.0
+    _HOST_STATUS_CACHE["data"] = None
+    if normalized == UPSTREAM_MODE_HOST:
+        host_dir = Path(_HOST_DATA_DIR).expanduser()
+        PORT_FILE = host_dir / "model-proxy-port"
+        PROVIDERS_FILE = host_dir / "config" / "providers.jsonc"
+        OFFICIAL_PROVIDERS_FILE = host_dir / "official-providers.json"
+        FALLBACK_PORTS = (_HOST_PORT,)
+    else:
+        PORT_FILE = MOBILEWORK_HOME / "model-proxy-port"
+        PROVIDERS_FILE = MOBILEWORK_HOME / "config" / "providers.jsonc"
+        OFFICIAL_PROVIDERS_FILE = MOBILEWORK_HOME / "official-providers.json"
+        FALLBACK_PORTS = (7820, 7821, 7822, 7823)
+    return current_upstream_target()
+
+
+def current_upstream_mode() -> str:
+    """当前上游来源模式（native / host）。"""
+    return _MODE
+
+
+def current_upstream_target() -> dict[str, Any]:
+    """当前上游指向摘要（模式、端口、端口文件、providers 文件、控制面地址）。"""
+    return {
+        "mode": _MODE,
+        "label": "自建 MWProxyHost" if _MODE == UPSTREAM_MODE_HOST else "原生 MobileWork",
+        "host_port": _HOST_PORT,
+        "host_admin_port": _HOST_ADMIN_PORT,
+        "host_data_dir": _HOST_DATA_DIR,
+        "fallback_ports": list(FALLBACK_PORTS),
+        "port_file": str(PORT_FILE),
+        "providers_file": str(PROVIDERS_FILE),
+        "admin_url": (f"http://127.0.0.1:{_HOST_ADMIN_PORT}"
+                      if _MODE == UPSTREAM_MODE_HOST else ""),
+    }
+
+
+#: 模块级当前模式与宿主参数（set_upstream_mode 会更新）
+_MODE: str = UPSTREAM_MODE_NATIVE
+_HOST_PORT: int = HOST_DEFAULT_PORT
+_HOST_ADMIN_PORT: int = HOST_DEFAULT_ADMIN_PORT
+_HOST_DATA_DIR: str = HOST_DEFAULT_DATA_DIR
+
+
+# ---------------------------------------------------------------------------
 # 端口与配置发现
 # ---------------------------------------------------------------------------
 
@@ -195,6 +294,54 @@ def _read_port_file() -> int | None:
     except OSError:
         return None
     return int(raw) if raw.isdigit() else None
+
+
+def host_status(*, timeout: float = 2.0, force: bool = False) -> dict[str, Any]:
+    """探测自建 MWProxyHost 控制面（/status），返回宿主运行态摘要。
+
+    仅在 host 模式有意义；native 模式返回 {"enabled": False, ...}。
+    结果缓存 5 秒，避免健康检查/看护频繁打控制面。
+    不抛异常：控制面不可达时返回 ok=False + error。
+    """
+    if _MODE != UPSTREAM_MODE_HOST:
+        return {"enabled": False, "ok": False, "mode": _MODE}
+    now = time.monotonic()
+    if (not force and _HOST_STATUS_CACHE["data"] is not None
+            and now - _HOST_STATUS_CACHE["ts"] < _HOST_STATUS_TTL):
+        return _HOST_STATUS_CACHE["data"]
+    info: dict[str, Any] = {
+        "enabled": True,
+        "ok": False,
+        "admin_url": f"http://127.0.0.1:{_HOST_ADMIN_PORT}",
+        "running": False,
+        "ready": False,
+        "port": None,
+        "tokenState": None,
+        "hasOfficialToken": False,
+        "loginMethod": None,
+        "account": None,
+        "providers": [],
+    }
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{_HOST_ADMIN_PORT}/status", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(data, dict):
+            info.update({
+                "ok": bool(data.get("ok", True)),
+                "running": bool(data.get("running")),
+                "ready": bool(data.get("ready")),
+                "port": data.get("port"),
+                "tokenState": data.get("tokenState"),
+                "hasOfficialToken": bool(data.get("hasOfficialToken")),
+                "loginMethod": data.get("loginMethod"),
+                "account": data.get("account"),
+                "providers": data.get("providers") or [],
+            })
+    except Exception as exc:  # noqa: BLE001
+        info["error"] = f"{type(exc).__name__}: {exc}"
+    _HOST_STATUS_CACHE.update({"ts": now, "data": info})
+    return info
 
 
 def probe_port(port: int, timeout: float = 2.0) -> bool:
@@ -618,8 +765,19 @@ def stream_chat(
 
 
 def health(*, timeout: float = 30.0) -> dict[str, Any]:
-    """健康检查：探测端口并发一次最小请求验证模型通道。"""
-    info: dict[str, Any] = {"ok": False, "endpoint": None, "providers": []}
+    """健康检查：探测端口并发一次最小请求验证模型通道。
+
+    v1.7.0：返回体增加 upstream_mode（native/host）与 host（自建宿主状态，
+    仅 host 模式有意义），便于 /health 与 GUI 区分当前上游来源。
+    """
+    info: dict[str, Any] = {
+        "ok": False, "endpoint": None, "providers": [],
+        "mode": current_upstream_mode(),
+        "mode_label": ("自建 MWProxyHost" if current_upstream_mode() == UPSTREAM_MODE_HOST
+                       else "原生 MobileWork"),
+    }
+    if current_upstream_mode() == UPSTREAM_MODE_HOST:
+        info["host"] = host_status(timeout=min(timeout, 3.0))
     try:
         ep = discover_endpoint()
     except ClientNotRunningError as exc:
