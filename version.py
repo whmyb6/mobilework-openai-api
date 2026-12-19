@@ -11,7 +11,7 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.7.2"
+__version__ = "1.7.3"
 
 #: 构建/发布日期（每次发布时更新）
 BUILD_DATE = "2026-12-19"
@@ -25,6 +25,20 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.7.3",
+        "date": "2026-12-19",
+        "changes": (
+            "修复 v1.7.2 打包环境切换导致系统托盘丢失的回归：恢复带 pystray 0.19.5 的 _pack_env "
+            "打包链重打 exe（v1.7.2 误用系统 Python3.11 打包，PYZ 未收集 pystray，运行时 import "
+            "失败 → tray_enabled=False → 关闭窗口直接停服务、最小化不再隐藏到托盘）；"
+            "① _init_tray 区分 ModuleNotFoundError（明确报『pystray 未随 exe 打包』并升为 error 级）"
+            "与其他依赖异常，避免缺包再被静默降级；"
+            "② _append_log 补捕获 ValueError 并置空 _logfh，防止退出期写 closed file 抛异常中断 "
+            "_pump 调度链（v1.7.2 起托盘菜单回调走 _call_in_ui/_pump，UI 泵停会导致托盘菜单无响应）。"
+            "验收：打包后 CArchiveReader 校验 PYZ 含 pystray 全套模块、GUI 日志首行为『系统托盘已就绪』。"
+        ),
+    },
     {
         "version": "1.7.2",
         "date": "2026-12-19",

@@ -1423,8 +1423,11 @@ class ServerGui:
         if self._logfh:
             try:
                 self._logfh.write(prefix + display_text + "\n")
-            except OSError:
-                pass
+            except (OSError, ValueError):
+                # v1.7.3：退出流程已关闭 _logfh，而已排队的 Tk 回调仍会进 _pump，
+                # 写 closed file 抛 ValueError 会在 _schedule_pump 之前中断 UI 泵，
+                # 令 _call_in_ui 队列（含托盘菜单回调）再无响应。置空后静默降级。
+                self._logfh = None
         # 统计
         if ev.level == "request":
             self._request_count += 1
@@ -1719,8 +1722,15 @@ class ServerGui:
         try:
             import pystray
             from pystray import MenuItem
-        except Exception:  # noqa: BLE001
-            self.bus.push("info", "未安装 pystray，托盘不可用（关闭窗口将直接退出）。")
+        except ModuleNotFoundError as exc:
+            # v1.7.3：打包环境缺依赖时明确区分「未随 exe 打包」与「依赖内部异常」，
+            # 避免像 v1.7.2 那样把缺包静默降级成 info 级「未安装 pystray」难以定位。
+            self.bus.push("error", f"托盘依赖缺失（{getattr(exc, 'name', '?')}）：pystray 未随 exe 打包，"
+                                  "托盘不可用（关闭窗口将直接退出）；请检查打包环境是否含 pystray。")
+            self.tray_enabled = False
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.bus.push("error", f"托盘依赖加载异常：{type(exc).__name__}: {exc}，托盘不可用。")
             self.tray_enabled = False
             return
         image = load_tray_image(32)
