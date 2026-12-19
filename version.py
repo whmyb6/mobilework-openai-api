@@ -11,7 +11,7 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
 
 #: 构建/发布日期（每次发布时更新）
 BUILD_DATE = "2026-12-19"
@@ -25,6 +25,28 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.7.1",
+        "date": "2026-12-19",
+        "changes": (
+            "看护机制同步支持两种客户端（上游来源切换后，拉起/重启/探活按当前目标走）："
+            "① 新增配置 host_exe（自建宿主 MWProxyHost_v0.3.2.exe 路径，默认 "
+            r"D:\MobileWork\mw-proxy-host\dist\MWProxyHost_v0.3.2.exe，环境变量 MW_HOST_EXE 优先、"
+            "settings.json 持久化）；② server.build_upstream_watcher：host 模式不再关闭看护，"
+            "改为 target_kind=host、exe_path=host_exe、候选端口 host_port，并透传拉起参数 "
+            "`--autostart --admin-port <adm> --data-dir <dir>`、控制面端口/数据目录/窗口标题关键字；"
+            "③ watchdog.py 泛化看护目标：_exe_name/_target_label 按目标 exe 命名，host 模式"
+            "深度判活改调宿主控制面 POST /probe（native 仍为 probe_chat），窗口状态识别兼容宿主"
+            "tkinter 窗口（TkTopLevel + 模型签名代理宿主/MWProxyHost 标题），拉起时带参数改用 "
+            "ShellExecuteW 原样透传（explorer.exe 会丢参数），清理宿主数据目录下的 Electron 锁；"
+            "④ server_gui.py 设置面板新增「宿主程序路径」输入 + 浏览/测试 + 存在性提示，"
+            "保存写入 host_exe；看护文案改为通用（原生模式→MobileWork.exe，host 模式→MWProxyHost）；"
+            "⑤ host 模式两个实测坑：--autostart 启动时主窗口隐藏（TkTopLevel 不可见），"
+            "不能判「无窗口→失效→反复重启」（改为进程存在即视为 main_window 存活）；"
+            "taskkill 只杀 GUI exe 会留下 Node 核心占着 7821/3031，拉起前先向控制面 "
+            "POST /shutdown 优雅关闭孤儿核心并等控制面下线；数据目录 ~ 先展开为绝对路径再透传。"
+        ),
+    },
     {
         "version": "1.7.0",
         "date": "2026-12-19",

@@ -144,7 +144,13 @@ def ping_auth(base_url: str | None = None, timeout: float = 5.0) -> dict:
 
 
 class MobileWorkWatcher:
-    """上游看护线程：探测端口/登录态 → 缺失或失效则拉起/重启 MobileWork。
+    """上游看护线程：探测端口/登录态 → 缺失或失效则拉起/重启目标客户端。
+
+    v1.7.1：看护目标可配置（`target_kind`），支持两种客户端：
+      - "native"（默认，行为与 v1.6.x 完全一致）：目标为 MobileWork.exe；
+      - "host"：目标为自建 MWProxyHost_v0.3.2.exe，拉起时透传宿主自己的参数
+        （--autostart --admin-port <adm> --data-dir <dir>），以 ShellExecute 启动，
+        深度探活走宿主控制面 /probe，进程/窗口识别按宿主 exe 名与窗口标题。
 
     用法：
         watcher = MobileWorkWatcher(settings, on_log=server.log)
@@ -170,9 +176,27 @@ class MobileWorkWatcher:
         deep_check: bool = True,
         deep_probe: Callable[[int, float], bool] | None = None,
         deep_fail_threshold: int = DEEP_FAIL_THRESHOLD,
+        target_kind: str = "native",
+        launch_args: tuple[str, ...] | list[str] | None = None,
+        admin_port: int | None = None,
+        data_dir: str | None = None,
+        window_keywords: tuple[str, ...] | list[str] | None = None,
     ) -> None:
         self.watch = watch
         self.exe_path = exe_path
+        #: v1.7.1：看护目标类型（native=原生客户端 / host=自建 MWProxyHost）
+        self.target_kind = (target_kind or "native").strip().lower()
+        if self.target_kind not in ("native", "host"):
+            self.target_kind = "native"
+        #: 拉起时透传给目标的参数（host 模式：--autostart --admin-port ... --data-dir ...）
+        self.launch_args = tuple(str(a) for a in (launch_args or ()))
+        #: host 模式控制面端口（深度探活 /probe 与 /status 用）
+        self.admin_port = int(admin_port) if admin_port else None
+        #: host 模式数据目录（拉起参数/日志提示用）
+        self.data_dir = (os.path.normpath(os.path.expanduser(str(data_dir)))
+                         if data_dir else None)
+        #: 主窗口标题关键字（host 模式下识别"主窗口存在"）
+        self.window_keywords = tuple(window_keywords or ())
         self.interval = max(1.0, float(interval))
         self.cooldown = max(5.0, float(cooldown))
         self.ports = ports or WATCH_FALLBACK_PORTS
@@ -198,6 +222,22 @@ class MobileWorkWatcher:
         self._proc: subprocess.Popen[bytes] | None = None
 
     # ------------------------------------------------------------------
+    # v1.7.1：目标客户端描述（日志用）
+    # ------------------------------------------------------------------
+
+    @property
+    def _target_label(self) -> str:
+        """日志/告警里的目标名称：原生客户端或自建宿主。"""
+        return "MWProxyHost" if self.target_kind == "host" else "MobileWork"
+
+    def _exe_name(self) -> str:
+        """目标 exe 文件名（小写，带 .exe）。"""
+        exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if not exe_name.endswith(".exe"):
+            exe_name += ".exe"
+        return exe_name
+
+    # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
 
@@ -212,15 +252,16 @@ class MobileWorkWatcher:
             target=self._run_loop, name="mobilework-watchdog", daemon=True
         )
         self._thread.start()
-        self._log("info", f"看护线程已启动：监控 MobileWork 代理端口 {self.ports}，"
+        self._log("info", f"看护线程已启动：监控 {self._target_label} 代理端口 {self.ports}，"
                           f"缺失/失效时自动拉起 {self.exe_path}")
         self._log("info", "增强项：Ghost 卡死自动重启="
                           f"{'开' if self.restart_on_hung else '关'}，"
                           f"登录态心跳校验={'开' if self.auth_check else '关'}，"
                           f"连续重启上限={self.max_restarts}")
         if not self._is_exe_present():
-            self._log("warn", f"MobileWork.exe 不存在：{self.exe_path}（若路径有误请设置 "
-                              f"MOBILEWORK_EXE 环境变量）")
+            env_hint = "MW_HOST_EXE" if self.target_kind == "host" else "MOBILEWORK_EXE"
+            self._log("warn", f"{self._exe_name()} 不存在：{self.exe_path}（若路径有误请设置 "
+                              f"{env_hint} 环境变量）")
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -250,7 +291,8 @@ class MobileWorkWatcher:
         # 端口可达时再发一次最小 chat 探测，连续 N 次失败才判定半死，避免抖动误杀。
         half_dead = False
         if reachable_port is not None and self.deep_check:
-            if self._deep_probe_ok(reachable_port):
+            # v1.7.1：深度探活按目标类型分派（native=probe_chat；host=控制面 /probe）
+            if self._deep_probe_target(reachable_port):
                 self._deep_fail_count = 0
             else:
                 self._deep_fail_count += 1
@@ -281,7 +323,7 @@ class MobileWorkWatcher:
             return
 
         # 端口不可达（原有逻辑）：先判断进程是否还在。
-        self._log("info", "检测到 MobileWork 代理端口不可达（客户端可能已退出/卡死）。")
+        self._log("info", f"检测到 {self._target_label} 代理端口不可达（客户端可能已退出/卡死）。")
         if not self._mobilework_running():
             self._maybe_launch()
             return
@@ -296,10 +338,10 @@ class MobileWorkWatcher:
                 reason = ("进程残留但无主窗口" if wstate == "no_window"
                           else "卡在更新/安装向导")
         if reason:
-            self._log("warn", f"MobileWork 进程存在但判定为失效：{reason}")
+            self._log("warn", f"{self._target_label} 进程存在但判定为失效：{reason}")
             self._maybe_restart(reason)
         else:
-            self._log("info", "MobileWork.exe 进程仍存在（未卡死、登录态正常），"
+            self._log("info", f"{self._exe_name()} 进程仍存在（未卡死、登录态正常），"
                               "等待其通道恢复，不重复拉起。")
 
     def _diagnose_dead(self) -> str:
@@ -396,6 +438,40 @@ class MobileWorkWatcher:
         except Exception:  # noqa: BLE001
             return False
 
+    def _host_deep_probe_ok(self, timeout: float = DEEP_PROBE_TIMEOUT) -> bool:
+        """host 模式深度判活：调宿主控制面 POST /probe（真发 chat）。
+
+        宿主 /probe 内部已带 60s 超时，这里把整体 HTTP 超时放宽到 timeout+5；
+        返回 {ok: true} 才算模型通道真的可用，其余一律 False（不抛异常）。
+        """
+        if not self.admin_port:
+            return False
+        try:
+            import json as _json
+            import urllib.request as _rq
+            req = _rq.Request(
+                f"http://127.0.0.1:{self.admin_port}/probe",
+                data=_json.dumps({"providerId": "mw-auto", "modelId": "auto"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _rq.urlopen(req, timeout=max(5.0, timeout + 5.0)) as resp:
+                body = _json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(isinstance(body, dict) and body.get("ok"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _deep_probe_target(self, port: int) -> bool:
+        """按目标类型选择深度探活实现（v1.7.1）。
+
+        注入了自定义 deep_probe（测试/特殊环境）时始终优先使用注入实现。
+        """
+        if self._deep_probe is not None:
+            return self._deep_probe_ok(port)
+        if self.target_kind == "host":
+            return self._host_deep_probe_ok(DEEP_PROBE_TIMEOUT)
+        return self._deep_probe_ok(port)
+
     def _auth_state(self) -> str:
         """登录态心跳探测（金标准）。unreachable 时含错误详情。"""
         base = self.oidc_base or None
@@ -407,14 +483,12 @@ class MobileWorkWatcher:
         return r.get("state", "unreachable")
 
     def _mobilework_pids(self) -> set[int]:
-        """返回所有 MobileWork.exe 进程的 PID 集合（v1.6.4）。
+        """返回所有目标进程（MobileWork.exe 或 MWProxyHost*.exe）的 PID 集合（v1.6.4 / v1.7.1）。
 
         Ghost 判定必须按 PID 归属，否则任意第三方程序的「未响应」窗口都会被
         误判为 MobileWork 卡死 → 误杀健康客户端。用 tasklist /FO CSV 拿 PID。
         """
-        exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if not exe_name.endswith(".exe"):
-            exe_name += ".exe"
+        exe_name = self._exe_name()
         pids: set[int] = set()
         try:
             out = subprocess.run(
@@ -477,7 +551,8 @@ class MobileWorkWatcher:
                     return True
                 title = ctypes.create_unicode_buffer(256)
                 GetWindowTextW(hwnd, title, 256)
-                if any(k in title.value for k in ("未响应", "Not Responding", "MobileWork")):
+                keywords = ("未响应", "Not Responding", *self._window_title_keys())
+                if any(k in title.value for k in keywords):
                     found[0] = True
                     return False
                 return True
@@ -488,16 +563,22 @@ class MobileWorkWatcher:
         except Exception:  # noqa: BLE001
             return False
 
+    def _window_title_keys(self) -> tuple[str, ...]:
+        """识别"主窗口"的标题关键字（host 模式使用宿主窗口标题，可配置）。"""
+        if self.window_keywords:
+            return self.window_keywords
+        if self.target_kind == "host":
+            return ("模型签名代理宿主", "MWProxyHost", "ProxyHost")
+        return ("MobileWork",)
+
     def _is_exe_present(self) -> bool:
         if not self.exe_path:
             return False
         return bool(shutil.which(self.exe_path) or __import__("os").path.exists(self.exe_path))
 
     def _mobilework_running(self) -> bool:
-        """检测 MobileWork.exe 是否已有进程在运行（tasklist 精确匹配）。"""
-        exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if not exe_name.endswith(".exe"):
-            exe_name += ".exe"
+        """检测目标 exe 是否已有进程在运行（tasklist 精确匹配）。"""
+        exe_name = self._exe_name()
         if shutil.which("tasklist"):
             try:
                 out = subprocess.run(
@@ -532,18 +613,18 @@ class MobileWorkWatcher:
             if not self._cooldown_ok():
                 return
             if not self._is_exe_present():
-                self._log("warn", f"MobileWork.exe 不存在（{self.exe_path}），无法自动拉起。")
+                self._log("warn", f"{self._exe_name()} 不存在（{self.exe_path}），无法自动拉起。")
                 return
             if not self._cleanup_before_launch():
                 return
             try:
-                self._log("info", f"自动拉起 MobileWork.exe：{self.exe_path}")
+                self._log("info", f"自动拉起 {self._exe_name()}：{self.exe_path}")
                 self._launch_process()
                 self._last_launch_ts = time.time()
-                self._log("info", "已发起拉起，等待 MobileWork 代理端口就绪…")
+                self._log("info", f"已发起拉起，等待 {self._target_label} 代理端口就绪…")
                 self._wait_ready_async()
             except Exception as exc:  # noqa: BLE001
-                self._log("error", f"拉起 MobileWork.exe 失败：{type(exc).__name__}: {exc}")
+                self._log("error", f"拉起 {self._exe_name()} 失败：{type(exc).__name__}: {exc}")
 
     def _maybe_restart(self, reason: str) -> None:
         """进程卡死/会话失效时自动重启（kill + launch），带轮次上限与冷却。"""
@@ -552,18 +633,18 @@ class MobileWorkWatcher:
                 return
             if self._restart_count >= self.max_restarts:
                 self._log("error", f"连续重启已达上限（{self.max_restarts} 次），停止自动重启；"
-                                   f"请手动处理 MobileWork 客户端（{reason}）。")
+                                   f"请手动处理 {self._target_label} 客户端（{reason}）。")
                 return
             try:
                 self._restart_count += 1
                 self._log("warn", f"[{self._restart_count}/{self.max_restarts}] "
-                                  f"自动重启 MobileWork（原因：{reason}）。")
+                                  f"自动重启 {self._target_label}（原因：{reason}）。")
                 self._restart_process()
                 self._last_launch_ts = time.time()
-                self._log("info", "已发起重启，等待 MobileWork 代理端口就绪…")
+                self._log("info", f"已发起重启，等待 {self._target_label} 代理端口就绪…")
                 self._wait_ready_async()
             except Exception as exc:  # noqa: BLE001
-                self._log("error", f"重启 MobileWork 失败：{type(exc).__name__}: {exc}")
+                self._log("error", f"重启 {self._target_label} 失败：{type(exc).__name__}: {exc}")
 
     def _cooldown_ok(self) -> bool:
         now = time.time()
@@ -593,10 +674,8 @@ class MobileWorkWatcher:
         """
         pids = self._mobilework_pids()
         if pids:
-            self._log("warn", f"启动前发现 {len(pids)} 个残留 MobileWork 进程，先清理。")
-            exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if not exe_name.endswith(".exe"):
-                exe_name += ".exe"
+            self._log("warn", f"启动前发现 {len(pids)} 个残留 {self._target_label} 进程，先清理。")
+            exe_name = self._exe_name()
             try:
                 subprocess.run(
                     ["taskkill", "/F", "/IM", exe_name],
@@ -606,54 +685,118 @@ class MobileWorkWatcher:
             except Exception as exc:  # noqa: BLE001
                 self._log("warn", f"清理残留进程异常：{type(exc).__name__}: {exc}")
             if not self._wait_processes_gone():
-                self._log("error", "残留 MobileWork 进程未能退出，放弃本轮拉起，"
+                self._log("error", f"残留 {self._target_label} 进程未能退出，放弃本轮拉起，"
                                    "避免多实例互锁导致主窗口永不出现。")
                 return False
         # 进程全部退出后清理 Electron 单实例锁文件（0 字节，仅为互斥标记）
-        lock = os.path.join(
-            os.path.expanduser("~"), ".mobilework", "electron", "lockfile")
-        try:
-            if os.path.isfile(lock):
-                os.remove(lock)
-                self._log("info", "已清理陈旧的单实例锁文件。")
-        except OSError as exc:  # noqa: BLE001
-            self._log("warn", f"清理单实例锁失败（忽略）：{exc}")
+        # native 模式清 ~/.mobilework/electron/lockfile；host 模式清宿主数据目录下的同名锁。
+        lock_dirs = [os.path.join(os.path.expanduser("~"), ".mobilework", "electron")]
+        if self.target_kind == "host" and self.data_dir:
+            lock_dirs.append(os.path.join(os.path.expanduser(self.data_dir), "electron"))
+        for lock_dir in lock_dirs:
+            lock = os.path.join(lock_dir, "lockfile")
+            try:
+                if os.path.isfile(lock):
+                    os.remove(lock)
+                    self._log("info", "已清理陈旧的单实例锁文件。")
+            except OSError as exc:  # noqa: BLE001
+                self._log("warn", f"清理单实例锁失败（忽略）：{exc}")
         return True
 
+    def _shutdown_orphan_host_core(self) -> None:
+        """host 模式拉起前：清理"GUI 已退出但 Node 核心还在听端口"的孤儿核心。
+
+        v1.7.1：MWProxyHost 由 GUI 进程 + 内部 Node 核心两部分组成；taskkill 只杀
+        GUI exe（mwproxyhost_*.exe）时，Node 核心可能残留在 7821/3031 上，新 GUI
+        会因端口占用降级或失败。这里在拉起前向控制面发 POST /shutdown（原模块
+        的优雅退出接口），等控制面关闭再启动，避免新旧核心抢端口。
+        """
+        if self.target_kind != "host" or not self.admin_port:
+            return
+        try:
+            import json as _json
+            import urllib.request as _rq
+            req = _rq.Request(
+                f"http://127.0.0.1:{self.admin_port}/shutdown",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _rq.urlopen(req, timeout=2.0) as resp:
+                resp.read(200)
+        except Exception:  # noqa: BLE001
+            return  # 控制面不可达 = 没有孤儿核心，直接拉起即可
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            try:
+                with _rq.urlopen(
+                        f"http://127.0.0.1:{self.admin_port}/health", timeout=1.0):
+                    pass
+            except Exception:  # noqa: BLE001
+                self._log("info", "已清理残留的宿主 Node 核心（控制面已关闭）。")
+                return
+            self._stop_evt.wait(0.4)
+        self._log("warn", "残留的宿主 Node 核心未在 6s 内退出，继续拉起（可能降级临时端口）。")
+
+    def _launch_command_line(self) -> str:
+        """目标启动命令行（不含 exe 本身），供 ShellExecute 参数传递。
+
+        v1.7.1：host 模式需要把 --autostart --admin-port <adm> --data-dir <dir>
+        原样传给 MWProxyHost，缺了 --data-dir 会把数据写到默认 HOME；
+        native 模式没有这些参数（与原行为一致）。
+        """
+        if not self.launch_args:
+            return ""
+        import subprocess as _sp
+        return _sp.list2cmdline(list(self.launch_args))
+
     def _launch_process(self) -> None:
-        """实际启动 MobileWork.exe（独立进程，不随本服务退出）。
+        """实际启动目标客户端（独立进程，不随本服务退出）。
 
         v1.6.5：Windows 改用 ShellExecute（explorer.exe 转交）启动，与用户双击
         行为一致；旧版 DETACHED_PROCESS/CREATE_NEW_PROCESS_GROUP + 继承 PyInstaller
         环境变量的方式会让 Electron 卡在启动链、只留后台进程不出主窗口。
-        非 Windows 或 ShellExecute 失败时回退到普通 Popen（不使用 DETACHED）。
+        v1.7.1：host 模式带参数时改用 ShellExecuteW（explorer.exe 不转折参数，
+        会把 --autostart/--data-dir 等丢掉），参数原样透传；无参数时仍走
+        explorer 路径（native 行为不变）。失败回退普通 Popen（不使用 DETACHED）。
         """
         exe_dir = os.path.dirname(self.exe_path) or None
+        cmdline = self._launch_command_line()
+        self._shutdown_orphan_host_core()
         if os.name == "nt":
             try:
-                self._proc = subprocess.Popen(
-                    ["explorer.exe", self.exe_path],
-                    cwd=exe_dir,
-                    close_fds=True,
-                )
-                return
+                if cmdline:
+                    # ShellExecuteW：lpFile=exe，lpParameters=参数串（已按 cmdline 规则加引号）
+                    import ctypes
+                    rc = ctypes.windll.shell32.ShellExecuteW(
+                        None, "open", self.exe_path, cmdline, exe_dir, 1)
+                    if rc and int(rc) > 32:
+                        self._log("info", f"ShellExecute 启动 {self._target_label} 成功"
+                                           f"（参数：{cmdline}）。")
+                        return
+                    self._log("warn", f"ShellExecute 启动失败（rc={rc}），回退普通启动。")
+                else:
+                    self._proc = subprocess.Popen(
+                        ["explorer.exe", self.exe_path],
+                        cwd=exe_dir,
+                        close_fds=True,
+                    )
+                    return
             except Exception as exc:  # noqa: BLE001
                 self._log("warn", f"ShellExecute 启动失败，回退普通启动：{exc}")
         flags = 0
         if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
             flags |= subprocess.CREATE_NEW_PROCESS_GROUP
         self._proc = subprocess.Popen(
-            [self.exe_path],
+            [self.exe_path, *list(self.launch_args)],
             cwd=exe_dir,
             creationflags=flags,
             close_fds=True,
         )
 
     def _restart_process(self) -> None:
-        """终止现有 MobileWork 进程并重新拉起（v1.6.5：等进程真正退出）。"""
-        exe_name = self.exe_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if not exe_name.endswith(".exe"):
-            exe_name += ".exe"
+        """终止现有目标进程并重新拉起（v1.6.5：等进程真正退出；v1.7.1 支持宿主）。"""
+        exe_name = self._exe_name()
         try:
             subprocess.run(
                 ["taskkill", "/F", "/IM", exe_name],
@@ -661,24 +804,32 @@ class MobileWorkWatcher:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception as exc:  # noqa: BLE001
-            self._log("warn", f"taskkill 终止 MobileWork 异常：{type(exc).__name__}: {exc}")
+            self._log("warn", f"taskkill 终止 {self._target_label} 异常：{type(exc).__name__}: {exc}")
         if not self._wait_processes_gone():
-            raise RuntimeError("残留 MobileWork 进程未退出，取消重启以避免多实例互锁")
+            raise RuntimeError(f"残留 {self._target_label} 进程未退出，取消重启以避免多实例互锁")
         self._launch_process()
 
     def _window_state(self) -> str:
-        """识别 MobileWork 启动后停留的界面状态（v1.6.4）。
+        """识别目标启动后停留的界面状态（v1.6.4 / v1.7.1）。
+
+        v1.7.1：host 模式的 MWProxyHost 以 `--autostart` 启动时主窗口是隐藏的
+        （只在托盘常驻），不能再把"无可见主窗口"当失效（会陷入反复重启）。
+        因此 host 模式仅用「目标进程存在」判断存活（窗口枚举仅供参考，不参与
+        重启判定）；native 模式保持原逻辑（Electron 残留子进程无窗口 → 失效）。
 
         返回：
-          - "install_wizard"：更新/安装向导（class=#32770，标题含安装/MobileWork）
+          - "install_wizard"：更新/安装向导（class=#32770，标题含安装/目标名）
           - "login_page"    ：主窗口存在但停在登录页
-          - "main_window"   ：主窗口存在（正常）
-          - "no_window"     ：无任何窗口（进程可能启动失败/已退出）
+          - "main_window"   ：主窗口存在（正常；host 模式含隐藏托盘主窗口）
+          - "no_window"     ：无任何可见窗口（进程可能启动失败/已退出）
           - "unknown"       ：无法判定（非 Windows 或探测异常）
         """
         pids = self._mobilework_pids()
         if not pids:
             return "no_window"
+        # host 模式：进程存在即视为存活（--autostart 时窗口隐藏，不是失效）
+        if self.target_kind == "host":
+            return "main_window"
         try:
             import ctypes
             from ctypes import wintypes
@@ -691,6 +842,7 @@ class MobileWorkWatcher:
             GetClassNameW = user32.GetClassNameW
             GetWindowTextW = user32.GetWindowTextW
             IsWindowVisible = user32.IsWindowVisible
+            title_keys = self._window_title_keys()
 
             state: list[str] = ["no_window"]
 
@@ -706,11 +858,11 @@ class MobileWorkWatcher:
                 t = title.value
                 # InstallShield 更新向导：class=#32770（标准对话框）
                 if cls.value == "#32770" and any(
-                        k in t for k in ("安装", "Install", "更新", "Setup", "MobileWork")):
+                        k in t for k in ("安装", "Install", "更新", "Setup", *title_keys)):
                     state[0] = "install_wizard"
                     return False
                 # Electron 主窗口 class=Chrome_WidgetWin_*
-                if "Chrome_WidgetWin" in cls.value and "MobileWork" in t:
+                if "Chrome_WidgetWin" in cls.value and any(k in t for k in title_keys):
                     state[0] = "main_window"
                     return False
                 return True
@@ -731,27 +883,27 @@ class MobileWorkWatcher:
             deadline = time.time() + WATCH_READY_TIMEOUT
             while not self._stop_evt.is_set() and time.time() < deadline:
                 if self._upstream_alive():
-                    self._log("info", "MobileWork 代理端口已就绪，上游链路恢复。")
+                    self._log("info", f"{self._target_label} 代理端口已就绪，上游链路恢复。")
                     return
                 self._stop_evt.wait(2.0)
             # 超时：诊断当前界面状态
             if not self._mobilework_running():
-                self._log("error", "等待上游就绪超时，且 MobileWork 进程已不存在——"
+                self._log("error", f"等待上游就绪超时，且 {self._target_label} 进程已不存在——"
                                    "启动可能失败，请检查 exe 路径或以手动双击方式确认错误信息。")
                 return
             wstate = self._window_state()
             if wstate == "install_wizard":
                 self._log("error", "等待上游就绪超时：检测到更新/安装向导窗口。"
-                                   "MobileWork 卡在安装流程，模型通道不会启动——"
+                                   f"{self._target_label} 卡在安装流程，模型通道不会启动——"
                                    "请在桌面完成安装向导（看护不会自动点击）。")
             elif wstate == "no_window":
-                self._log("error", "等待上游就绪超时：MobileWork 进程存在但无可见窗口，"
+                self._log("error", f"等待上游就绪超时：{self._target_label} 进程存在但无可见窗口，"
                                    "可能启动异常或崩溃残留。建议手动重启客户端。")
             elif wstate == "main_window":
                 self._log("warn", "等待上游就绪超时：主窗口已打开但未登录或无会话。"
-                                   "请在 MobileWork 完成登录并打开任一会话（模型通道随会话启动）。")
+                                   f"请在 {self._target_label} 完成登录并打开任一会话（模型通道随会话启动）。")
             else:
-                self._log("warn", "等待 MobileWork 代理端口就绪超时（状态未知），"
+                self._log("warn", f"等待 {self._target_label} 代理端口就绪超时（状态未知），"
                                    "将在冷却期后再次尝试。")
 
         threading.Thread(target=_waiter, daemon=True).start()

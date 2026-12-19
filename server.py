@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import traceback
@@ -952,6 +953,8 @@ def build_settings(args: argparse.Namespace) -> Settings:
         host_port=base.host_port,
         host_admin_port=base.host_admin_port,
         host_data_dir=base.host_data_dir,
+        host_exe=base.host_exe,
+        mobilework_exe=base.mobilework_exe,
         upstream_retries=base.upstream_retries,
         max_body_bytes=base.max_body_bytes,
         max_tokens_ceiling=base.max_tokens_ceiling,
@@ -970,24 +973,39 @@ def build_settings(args: argparse.Namespace) -> Settings:
 
 
 def build_upstream_watcher(settings: Settings) -> dict[str, Any]:
-    """构造看护（watchdog）参数（v1.7.0，供 start_watchdog / 测试共用）。
+    """构造看护（watchdog）参数（v1.7.0；v1.7.1 host 模式也启用看护）。
 
     - native 模式：watch=settings.watch_mobilework，端口取显式 upstream_port 或
       7820..7823 回退，拉起 MobileWork.exe；
-    - host 模式：看护关闭（watch=False，不拉起原生客户端），只把候选端口限定为
-      自建宿主端口 host_port，避免把原生客户端 7820 当成上游。
+    - host 模式：看护目标改为自建宿主 MWProxyHost_v0.3.2.exe（exe_path=host_exe），
+      拉起时透传 `--autostart --admin-port <adm> --data-dir <dir>`（ShellExecuteW），
+      候选端口限定为 host_port，深度探活走宿主控制面 POST /probe，窗口识别按
+      宿主窗口标题；逻辑与 native 完全同构，切换上游来源不需要换一套看护。
     """
     if settings.is_host_mode:
+        # v1.7.1：~ 展开成绝对路径再透传（MWProxyHost 的 Node 核心不会展开 ~，
+        # 直接传 "~/.mobilework-host" 会被当成相对路径，数据目录就跑偏了）。
+        host_dir = os.path.normpath(os.path.expanduser(settings.host_data_dir))
         return {
-            "watch": False,
-            "exe_path": settings.mobilework_exe,
+            "watch": bool(settings.watch_mobilework),
+            "exe_path": settings.host_exe,
             "interval": settings.watch_interval,
             "cooldown": settings.watch_cooldown,
             "ports": (int(settings.host_port),),
-            "restart_on_hung": False,
+            "restart_on_hung": settings.watch_restart_on_hung,
             "auth_check": False,
             "oidc_base": None,
             "max_restarts": settings.watch_max_restarts,
+            # v1.7.1：host 目标参数（拉起透传 + 控制面探活 + 窗口标题识别）
+            "target_kind": "host",
+            "launch_args": (
+                "--autostart",
+                "--admin-port", str(int(settings.host_admin_port)),
+                "--data-dir", host_dir,
+            ),
+            "admin_port": int(settings.host_admin_port),
+            "data_dir": host_dir,
+            "window_keywords": ("模型签名代理宿主", "MWProxyHost"),
         }
     ports = ((settings.upstream_port,) if getattr(settings, "upstream_port", None)
              else (7820, 7821, 7822, 7823))
@@ -1001,6 +1019,7 @@ def build_upstream_watcher(settings: Settings) -> dict[str, Any]:
         "auth_check": settings.watch_auth_check,
         "oidc_base": settings.watch_oidc_base or None,
         "max_restarts": settings.watch_max_restarts,
+        "target_kind": "native",
     }
 
 
@@ -1132,6 +1151,12 @@ def start_watchdog(settings: Settings) -> object:
             auth_check=kw["auth_check"],
             oidc_base=kw["oidc_base"],
             max_restarts=kw["max_restarts"],
+            # v1.7.1：host 目标（拉起参数/控制面端口/数据目录/窗口标题）
+            target_kind=kw.get("target_kind", "native"),
+            launch_args=kw.get("launch_args"),
+            admin_port=kw.get("admin_port"),
+            data_dir=kw.get("data_dir"),
+            window_keywords=kw.get("window_keywords"),
         )
         watcher.start()
         _WATCHER = watcher

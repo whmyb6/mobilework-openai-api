@@ -9,7 +9,9 @@
   * host   → 指向宿主数据目录，FALLBACK_PORTS=(host_port,)；
   * 非法的 mode 回退 native；
 - server.build_settings：把 upstream_mode/host_* 传入 Settings 并把模式同步到 mw_upstream；
-- server.build_upstream_watcher：native 模式看护开/端口 7820..7823；host 模式看护关/端口仅 host_port；
+- server.build_upstream_watcher：native 模式看护开/端口 7820..7823；
+  host 模式（v1.7.1）看护开、目标改为 host_exe、端口仅 host_port，并带拉起参数
+  （--autostart --admin-port <adm> --data-dir <dir>）与控制面端口/数据目录/窗口关键字；
 - server.apply_upstream_config 幂等。
 """
 
@@ -64,7 +66,8 @@ def test_defaults() -> None:
         assert s.host_port == 7821
         assert s.host_admin_port == 3031
         assert s.host_data_dir == "~/.mobilework-host"
-        _ok("默认值：native / 7821 / 3031 / ~/.mobilework-host")
+        assert "MWProxyHost" in s.host_exe, s.host_exe
+        _ok("默认值：native / 7821 / 3031 / ~/.mobilework-host / host_exe")
     finally:
         _restore(orig)
 
@@ -162,14 +165,22 @@ def test_build_settings_and_watcher() -> None:
         assert up.current_upstream_mode() == "host"
         assert up.PORT_FILE == Path("D:/mw-h/model-proxy-port")
         kw2 = srv.build_upstream_watcher(s_host)
-        assert kw2["watch"] is False, kw2
+        # v1.7.1：host 模式也启用看护，目标改为自建宿主 MWProxyHost，不是原生客户端
+        assert kw2["watch"] is True, kw2
+        assert kw2["target_kind"] == "host", kw2
+        assert "MWProxyHost" in kw2["exe_path"] and "MobileWork.exe" not in kw2["exe_path"], kw2
         assert kw2["ports"] == (7825,), kw2
-        assert kw2["restart_on_hung"] is False and kw2["auth_check"] is False
+        import os as _os
+        expect_dir = _os.path.normpath("D:/mw-h")
+        assert kw2["admin_port"] == 3035 and kw2["data_dir"] == expect_dir, kw2
+        assert kw2["launch_args"] == ("--autostart", "--admin-port", "3035",
+                                      "--data-dir", expect_dir), kw2
+        assert kw2["auth_check"] is False
         # 幂等
         srv.apply_upstream_config(s_host)
         srv.apply_upstream_config(s_host)
         assert up.PORT_FILE == Path("D:/mw-h/model-proxy-port")
-        _ok("build_settings/build_upstream_watcher：host 模式关闭看护、仅监控宿主端口")
+        _ok("build_settings/build_upstream_watcher：host 模式看护拉起 MWProxyHost（透传参数）")
     finally:
         _restore(orig)
         _reset_upstream()
@@ -185,6 +196,24 @@ def test_host_status_off_in_native() -> None:
         _reset_upstream()
 
 
+def test_host_exe_persistence_and_env() -> None:
+    """v1.7.1：host_exe 可持久化 + 环境变量 MW_HOST_EXE 优先。"""
+    tmpdir, orig = _with_temp_config()
+    try:
+        config.save_config_file({"host_exe": "E:/Host/MWProxyHost_v0.3.2.exe"})
+        config.invalidate_config_cache()
+        s = config.Settings()
+        assert s.host_exe == "E:/Host/MWProxyHost_v0.3.2.exe", s.host_exe
+        os.environ["MW_HOST_EXE"] = "F:/Env/MWProxyHost.exe"
+        config.invalidate_config_cache()
+        s2 = config.Settings()
+        assert s2.host_exe == "F:/Env/MWProxyHost.exe", s2.host_exe
+        _ok("host_exe：配置文件持久化 + MW_HOST_EXE 环境变量优先")
+    finally:
+        os.environ.pop("MW_HOST_EXE", None)
+        _restore(orig)
+
+
 if __name__ == "__main__":
     test_defaults()
     test_persist_and_read()
@@ -192,4 +221,5 @@ if __name__ == "__main__":
     test_set_upstream_mode_paths()
     test_build_settings_and_watcher()
     test_host_status_off_in_native()
+    test_host_exe_persistence_and_env()
     print(f"\n全部通过：{PASS} 项")

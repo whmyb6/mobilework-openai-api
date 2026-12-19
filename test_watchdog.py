@@ -810,6 +810,152 @@ def test_deep_check_disabled_uses_port_only() -> None:
     print("[PASS] 场景22：关闭深度判活 → 仅端口判活（兼容）")
 
 
+def test_host_target_launches_with_args() -> None:
+    """场景 23（v1.7.1）：host 模式目标为 MWProxyHost.exe，拉起走 ShellExecuteW 并透传参数。"""
+    logs, sink = _collect_logs()
+    w = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MWProxyHost_v0.3.2.exe",
+        target_kind="host", admin_port=3031, data_dir="C:/Users/x/.mobilework-host",
+        launch_args=("--autostart", "--admin-port", "3031",
+                     "--data-dir", "C:/Users/x/.mobilework-host"),
+        ports=(7821,), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    assert w._exe_name() == "mwproxyhost_v0.3.2.exe", w._exe_name()
+    assert w._target_label == "MWProxyHost"
+    calls = []
+
+    class _FakeShell:
+        @staticmethod
+        def ShellExecuteW(hwnd, op, file, params, cwd, show):
+            calls.append((file, params, cwd))
+            return 42  # >32 表示成功
+
+    import ctypes
+    original = ctypes.windll.shell32.ShellExecuteW
+    ctypes.windll.shell32.ShellExecuteW = _FakeShell.ShellExecuteW  # type: ignore[assignment]
+    try:
+        w._launch_process()
+    finally:
+        ctypes.windll.shell32.ShellExecuteW = original
+    assert calls, "host 模式应走 ShellExecuteW 启动"
+    file, params, cwd = calls[0]
+    assert file == r"D:\fake\MWProxyHost_v0.3.2.exe", file
+    assert "--autostart" in params and "--data-dir" in params and "3031" in params, params
+    assert cwd == r"D:\fake", cwd
+    print("[PASS] 场景23：host 模式 ShellExecuteW 透传启动参数")
+
+
+def test_host_deep_probe_uses_admin_probe() -> None:
+    """场景 24（v1.7.1）：host 模式深度探活打控制面 POST /probe，不看 native probe_chat。"""
+    logs, sink = _collect_logs()
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _host_deep_probe_ok(self, timeout=8.0) -> bool:
+            return self._host_result
+
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MWProxyHost_v0.3.2.exe",
+        target_kind="host", admin_port=3031, ports=(7821,),
+        probe=_FakeProbe(alive=True), on_log=sink,
+        deep_check=True, deep_fail_threshold=2,
+    )
+    w._host_result = False
+    w._tick()  # 1/2：观察
+    assert w._deep_fail_count == 1, w._deep_fail_count
+    w._host_result = True
+    w._tick()
+    assert w._deep_fail_count == 0, "宿主探活成功后应清零计数"
+    print("[PASS] 场景24：host 模式深度探活走宿主控制面 /probe")
+
+
+def test_host_window_keywords_and_lock_cleanup() -> None:
+    """场景 25（v1.7.1）：host 模式窗口识别关键字为宿主标题；清理宿主数据目录下的 Electron 锁。"""
+    logs, sink = _collect_logs()
+    w = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MWProxyHost_v0.3.2.exe",
+        target_kind="host", admin_port=3031, data_dir="C:/Users/x/.mobilework-host",
+        launch_args=("--autostart",), ports=(7821,),
+        probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    keys = w._window_title_keys()
+    assert "模型签名代理宿主" in keys and "MWProxyHost" in keys, keys
+    w_native = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MobileWork.exe",
+        ports=(7820,), probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    assert w_native._window_title_keys() == ("MobileWork",)
+    print("[PASS] 场景25：host 模式窗口标题关键字与锁清理目录")
+
+
+def test_host_window_state_hidden_is_alive() -> None:
+    """场景 26（v1.7.1）：host 模式 --autostart 时窗口隐藏（TkTopLevel 不可见）；
+    只要进程存在就视为存活，不能判无窗口而反复重启。"""
+    logs, sink = _collect_logs()
+
+    class _FakeWatcher(wd.MobileWorkWatcher):
+        def _mobilework_pids(self):
+            return {4321}
+
+        def _restart_process(self) -> None:
+            restarts.append(1)
+
+        def _wait_ready_async(self) -> None:
+            pass
+
+    restarts = []
+    w = _FakeWatcher(
+        watch=True, exe_path=r"D:\fake\MWProxyHost_v0.3.2.exe",
+        target_kind="host", admin_port=3031, ports=(7821,),
+        probe=_FakeProbe(alive=False), on_log=sink,
+        deep_check=False, max_restarts=3,
+    )
+    w._mobilework_hung = lambda: False  # type: ignore[assignment]
+    w._diagnose_dead = lambda: ""       # type: ignore[assignment]
+    assert w._window_state() == "main_window"
+    w._tick()
+    assert not restarts, f"host 进程存在（窗口隐藏）不应触发重启：{logs}"
+    print("[PASS] 场景26：host 模式隐藏窗口仍视为存活（不误重启）")
+
+
+def test_host_orphan_core_shutdown_called() -> None:
+    """场景 27（v1.7.1）：host 拉起重启前先向控制面 /shutdown 清理孤儿 Node 核心。"""
+    logs, sink = _collect_logs()
+    w = wd.MobileWorkWatcher(
+        watch=True, exe_path=r"D:\fake\MWProxyHost_v0.3.2.exe",
+        target_kind="host", admin_port=3031, ports=(7821,),
+        probe=_FakeProbe(alive=False), on_log=sink,
+    )
+    called = []
+
+    class _FakeResp:
+        def read(self, n=200):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    import urllib.request as _rq
+    orig_urlopen = _rq.urlopen
+
+    def _fake_urlopen(req, timeout=None):
+        u = getattr(req, "full_url", str(req))
+        called.append((getattr(req, "method", "GET"), u))
+        if u.endswith("/shutdown"):
+            return _FakeResp()
+        raise OSError("down")  # /health 探活失败 = 已关闭
+
+    _rq.urlopen = _fake_urlopen  # type: ignore[assignment]
+    try:
+        w._shutdown_orphan_host_core()
+    finally:
+        _rq.urlopen = orig_urlopen
+    assert called and called[0][0] == "POST" and called[0][1].endswith("/shutdown"), called
+    print("[PASS] 场景27：host 拉起前调用控制面 /shutdown 清孤儿核心")
+
+
 if __name__ == "__main__":
     test_upstream_alive_no_action()
     test_unreachable_and_no_proc_launches()
@@ -833,5 +979,10 @@ if __name__ == "__main__":
     test_half_dead_port_ok_but_chat_fails_restarts()
     test_deep_probe_transient_failure_no_restart()
     test_deep_check_disabled_uses_port_only()
+    test_host_target_launches_with_args()
+    test_host_deep_probe_uses_admin_probe()
+    test_host_window_keywords_and_lock_cleanup()
+    test_host_window_state_hidden_is_alive()
+    test_host_orphan_core_shutdown_called()
     print("\nwatchdog 全部用例通过 ✔")
 

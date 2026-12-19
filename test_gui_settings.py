@@ -47,7 +47,10 @@ def main() -> int:
     texts = _collect_texts(top)
     joined = " ".join(texts)
     for kw in ("MobileWork 客户端路径", "浏览", "测试", "启用看护",
-               "探测间隔", "拉起冷却", "仅保存", "保存并重启服务"):
+               "探测间隔", "拉起冷却", "仅保存", "保存并重启服务",
+               # v1.7.0/1.7.1 新增控件
+               "上游来源（模型通道）", "宿主端口", "控制面端口", "宿主数据目录",
+               "宿主程序路径"):
         assert kw in joined, f"设置窗口缺少控件：{kw}\n实际：{joined}"
     print("[PASS] 设置窗口构建成功，关键控件齐全")
 
@@ -70,7 +73,18 @@ def main() -> int:
         assert data["mobilework_exe"] == "D:/Smoke/MobileWork.exe", data
         assert data["watch_interval"] == 25.0, data
         assert data["watch_cooldown"] == 120.0, data
+        assert data.get("upstream_mode") == "native", data
+        assert "MWProxyHost" in data.get("host_exe", ""), data
         print("[PASS] 设置保存回调写出正确配置")
+
+        # v1.7.1：host_exe 独立保存（不影响 native 模式，旧调用方缺省保持原值）
+        host_exe_var = tk.StringVar(value="D:/Custom/MWProxyHost_v0.3.2.exe")
+        gui._save_settings(top, host_var, exe_var, watch_var, iv, cv,
+                           restart=False, host_exe_var=host_exe_var)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        assert data["host_exe"] == "D:/Custom/MWProxyHost_v0.3.2.exe", data
+        assert data["mobilework_exe"] == "D:/Smoke/MobileWork.exe", data
+        print("[PASS] host_exe 可独立保存，与原配置项互不影响")
 
         # 非法输入应被拒绝且不落盘
         bad_exe = tk.StringVar(value="")

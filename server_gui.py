@@ -381,8 +381,8 @@ class ServerGui:
         tk = self.tk
         top = tk.Toplevel(self.root)
         top.title("设置")
-        top.geometry("760x660")
-        top.minsize(680, 620)
+        top.geometry("780x730")
+        top.minsize(700, 690)
         top.configure(bg="#1e1e24")
         top.transient(self.root)
         self._top_windows.add(top)
@@ -400,6 +400,7 @@ class ServerGui:
         host_port_var = tk.StringVar(value=str(cur.host_port))
         host_admin_var = tk.StringVar(value=str(cur.host_admin_port))
         host_dir_var = tk.StringVar(value=cur.host_data_dir)
+        host_exe_var = tk.StringVar(value=cur.host_exe)
 
         pad = {"padx": 16}
 
@@ -451,6 +452,45 @@ class ServerGui:
                             fg="#e6e6e6", insertbackground="#e6e6e6", relief="flat",
                             font=("Consolas", 10))
         hd_entry.grid(row=0, column=5, padx=(6, 0), ipady=3)
+        # v1.7.1：自建宿主 exe 路径（host 模式看护拉起它）
+        hrow = tk.Frame(top, bg="#1e1e24")
+        hrow.pack(fill="x", **pad, pady=(4, 0))
+        tk.Label(hrow, text="宿主程序路径", bg="#1e1e24", fg="#c8c8c8",
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        he_entry = tk.Entry(hrow, textvariable=host_exe_var, bg="#14141a",
+                            fg="#e6e6e6", insertbackground="#e6e6e6", relief="flat",
+                            font=("Consolas", 10))
+        he_entry.pack(side="left", fill="x", expand=True, padx=(8, 0), ipady=3)
+        tk.Button(hrow, text="浏览…", bg="#252530", fg="#9fd3ff", relief="flat",
+                  activebackground="#30303a", font=("Microsoft YaHei UI", 9),
+                  command=lambda: self._browse_exe(top, host_exe_var,
+                                                   title="选择 MWProxyHost 可执行文件")
+                  ).pack(side="left", padx=(6, 0))
+        tk.Button(hrow, text="测试", bg="#252530", fg="#9fd3ff", relief="flat",
+                  activebackground="#30303a", font=("Microsoft YaHei UI", 9),
+                  command=lambda: self._test_exe(host_exe_var)).pack(
+                      side="left", padx=(6, 0))
+        host_exe_status = tk.Label(top, text="", bg="#1e1e24", fg="#8b98a9",
+                                   font=("Microsoft YaHei UI", 9), anchor="w")
+        host_exe_status.pack(fill="x", **pad, pady=(2, 0))
+
+        def _refresh_host_exe_status(*_a) -> None:
+            p = host_exe_var.get().strip()
+            if mode_var.get() != "host":
+                host_exe_status.configure(
+                    text="宿主程序路径仅在「自建 MWProxyHost」模式下使用（看护拉起/重启宿主）。",
+                    fg="#8b98a9")
+            elif not p:
+                host_exe_status.configure(text="⚠ 路径为空，host 模式看护将无法自动拉起。",
+                                          fg="#e0a33a")
+            elif os.path.exists(p):
+                host_exe_status.configure(text="✓ 路径存在。", fg="#4ec9a0")
+            else:
+                host_exe_status.configure(text="⚠ 该路径不存在，host 模式看护只告警、不会拉起。",
+                                          fg="#f26b5e")
+        host_exe_var.trace_add("write", _refresh_host_exe_status)
+        mode_var.trace_add("write", _refresh_host_exe_status)
+        _refresh_host_exe_status()
         mode_status = tk.Label(top, text="", bg="#1e1e24", fg="#8b98a9",
                                font=("Microsoft YaHei UI", 9), anchor="w",
                                justify="left")
@@ -483,17 +523,17 @@ class ServerGui:
                 except Exception as exc:  # noqa: BLE001
                     hint += f"\n  宿主状态探测失败：{exc}"
                 mode_status.configure(text=hint, fg="#4ec9a0")
-                for w in (hp_entry, ha_entry, hd_entry):
+                for w in (hp_entry, ha_entry, hd_entry, he_entry):
                     w.configure(state="normal", bg="#14141a", fg="#e6e6e6")
             else:
                 mode_status.configure(
                     text="原生 MobileWork：8788 自动发现 ~/.mobilework/model-proxy-port 或 7820..7823 端口；"
                          "看护会按下方「看护」设置自动拉起 MobileWork.exe。",
                     fg="#8b98a9")
-                for w in (hp_entry, ha_entry, hd_entry):
+                for w in (hp_entry, ha_entry, hd_entry, he_entry):
                     w.configure(state="disabled", bg="#23232b", fg="#7a7a85")
         mode_var.trace_add("write", _refresh_mode_status)
-        for v in (host_port_var, host_admin_var, host_dir_var):
+        for v in (host_port_var, host_admin_var, host_dir_var, host_exe_var):
             v.trace_add("write", _refresh_mode_status)
         _refresh_mode_status()
 
@@ -564,8 +604,8 @@ class ServerGui:
         _refresh_exe_status()
 
         # ---- 看护开关 ----
-        tk.Label(top, text="看护（MobileWork 退出时自动拉起，仅原生模式生效）", bg="#1e1e24",
-                 fg="#9fd3ff", font=("Microsoft YaHei UI", 10, "bold"),
+        tk.Label(top, text="看护（上游客户端退出时自动拉起：原生模式→MobileWork.exe，host 模式→MWProxyHost）",
+                 bg="#1e1e24", fg="#9fd3ff", font=("Microsoft YaHei UI", 10, "bold"),
                  anchor="w").pack(fill="x", **pad, pady=(10, 2))
         chk = tk.Checkbutton(top, text="启用看护", variable=watch_var,
                              bg="#1e1e24", fg="#e6e6e6", selectcolor="#252530",
@@ -601,25 +641,25 @@ class ServerGui:
                   command=lambda: self._save_settings(
                       top, host_var, exe_var, watch_var, interval_var,
                       cooldown_var, mode_var, host_port_var, host_admin_var,
-                      host_dir_var, restart=True)).pack(side="left")
+                      host_dir_var, host_exe_var, restart=True)).pack(side="left")
         tk.Button(btns, text="仅保存", bg="#252530", fg="#9fd3ff",
                   relief="flat", activebackground="#30303a",
                   font=("Microsoft YaHei UI", 10),
                   command=lambda: self._save_settings(
                       top, host_var, exe_var, watch_var, interval_var,
                       cooldown_var, mode_var, host_port_var, host_admin_var,
-                      host_dir_var, restart=False)).pack(side="left", padx=8)
+                      host_dir_var, host_exe_var, restart=False)).pack(side="left", padx=8)
         tk.Button(btns, text="取消", bg="#252530", fg="#e6e6e6",
                   relief="flat", activebackground="#30303a",
                   font=("Microsoft YaHei UI", 10),
                   command=lambda: self._close_top(top)).pack(side="right")
 
-    def _browse_exe(self, parent, var) -> None:
-        """文件选择对话框，定位 MobileWork.exe。"""
+    def _browse_exe(self, parent, var, title: str = "选择 MobileWork.exe") -> None:
+        """文件选择对话框，定位 MobileWork.exe / MWProxyHost 可执行文件。"""
         from tkinter import filedialog
         initial = os.path.dirname(var.get().strip()) or "D:/Program Files/MobileWork"
         path = filedialog.askopenfilename(
-            parent=parent, title="选择 MobileWork.exe",
+            parent=parent, title=title,
             initialdir=initial if os.path.isdir(initial) else None,
             filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")])
         if path:
@@ -642,12 +682,13 @@ class ServerGui:
     def _save_settings(self, top, host_var, exe_var, watch_var,
                        interval_var, cooldown_var, mode_var=None,
                        host_port_var=None, host_admin_var=None,
-                       host_dir_var=None, *, restart: bool) -> None:
+                       host_dir_var=None, host_exe_var=None, *, restart: bool) -> None:
         """校验并写入 settings.json，可选重启服务使其生效。
 
         v1.7.0：新增上游来源（mode_var: native/host）与自建宿主参数
         （host_port_var/host_admin_var/host_dir_var）；这些参数缺省时保持原值，
         便于旧调用方/旧测试兼容。
+        v1.7.1：新增 host_exe_var（宿主 exe 路径，host 模式看护拉起用）。
         """
         import config as cfg
 
@@ -695,6 +736,9 @@ class ServerGui:
             return
         host_dir = ((host_dir_var.get() if host_dir_var is not None
                      else cur.host_data_dir).strip() or "~/.mobilework-host")
+        # v1.7.1：host 模式宿主程序路径（看护拉起它；缺省/旧调用方保持原值）
+        host_exe = ((host_exe_var.get() if host_exe_var is not None
+                     else cur.host_exe).strip() or cur.host_exe)
 
         updates = {
             "host": host,
@@ -706,6 +750,7 @@ class ServerGui:
             "host_port": host_port,
             "host_admin_port": host_admin,
             "host_data_dir": host_dir,
+            "host_exe": host_exe,
         }
         try:
             path = cfg.save_config_file(updates)
@@ -718,7 +763,11 @@ class ServerGui:
             self.bus.push("info", f"监听地址已设为 {host}（重启服务后局域网可访问）。")
         if mode == "host":
             self.bus.push("info", f"上游来源：自建 MWProxyHost_v0.3.2 → 端口 {host_port}"
-                                  f"（控制面 {host_admin}，数据目录 {host_dir}）；看护将停用。")
+                                  f"（控制面 {host_admin}，数据目录 {host_dir}）；"
+                                  f"看护将自动拉起/重启宿主（{host_exe}）。")
+            if not os.path.exists(host_exe):
+                self.bus.push("warn", f"注意：宿主程序路径不存在（{host_exe}），"
+                                      f"host 模式看护只告警不拉起。")
         else:
             if os.path.exists(exe):
                 self.bus.push("info", f"上游来源：原生 MobileWork（{exe}）。")

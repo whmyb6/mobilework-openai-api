@@ -34,6 +34,7 @@ PERSISTENT_KEYS: tuple[str, ...] = (
     "host_port",
     "host_admin_port",
     "host_data_dir",
+    "host_exe",
     "upstream_timeout",
     "upstream_retries",
     "watch_restart_on_hung",
@@ -295,6 +296,13 @@ class Settings:
             _cfg_str("MW_HOST_DATA_DIR", "host_data_dir", "~/.mobilework-host")
         )
     )
+    #: 自建宿主可执行文件 MWProxyHost_vX.Y.Z.exe（v1.7.1：host 模式下看护拉起它）
+    host_exe: str = field(
+        default_factory=lambda: _cfg_str(
+            "MW_HOST_EXE", "host_exe",
+            r"D:\MobileWork\mw-proxy-host\dist\MWProxyHost_v0.3.2.exe",
+        )
+    )
     #: 上游调用失败的最大重试次数（仅对连接类瞬时错误重试）
     upstream_retries: int = field(
         default_factory=lambda: _cfg_int(
@@ -427,7 +435,9 @@ class Settings:
             f"看护 MobileWork: {'开启' if self.watch_mobilework else '关闭'}"
             + ("" if self.watch_mobilework else "（不改行为）"),
             f"看护间隔/冷却 : {self.watch_interval:g}s / {self.watch_cooldown:g}s",
-            f"看护 exe      : {self.mobilework_exe}",
+            f"看护 exe      : "
+            + (self.host_exe if self.is_host_mode else self.mobilework_exe)
+            + ("（自建宿主）" if self.is_host_mode else "（原生客户端）"),
             f"配置文件      : {config_path()}"
             + ("" if config_path().exists() else "（尚未创建，可在界面「设置」中保存）"),
             f"请求体上限    : {self.max_body_bytes // 1024} KB",
