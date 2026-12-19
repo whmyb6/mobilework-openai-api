@@ -11,7 +11,7 @@ from __future__ import annotations
 # 版本信息（发布新版本时修改这里）
 # ---------------------------------------------------------------------------
 
-__version__ = "1.7.1"
+__version__ = "1.7.2"
 
 #: 构建/发布日期（每次发布时更新）
 BUILD_DATE = "2026-12-19"
@@ -25,6 +25,22 @@ STAGE = "stable"
 # ---------------------------------------------------------------------------
 
 HISTORY: list[dict[str, str]] = [
+    {
+        "version": "1.7.2",
+        "date": "2026-12-19",
+        "changes": (
+            "设置面板与文案清理 + 修复「重新选择启动 exe / 保存并重启服务后配置未生效」："
+            "① 文案去版本号：设置面板单选项改为「自建 MWProxyHost（独立登录态）」，保存日志/提示/README "
+            "同步去掉写死的 _v0.3.2（宿主会迭代，版本号由实际 exe 路径体现）；"
+            "② config.resolve_host_exe：host_exe 默认值不再写死 MWProxyHost_v0.3.2.exe，改为自动解析 "
+            r"D:\MobileWork\mw-proxy-host\dist 下版本号最高的 MWProxyHost_v*.exe（目录/文件缺失回落 "
+            "MWProxyHost.exe），环境变量 MW_HOST_EXE 与 settings.json 的 host_exe 优先；"
+            "③ 修复保存并重启后服务起不来：GUI 工作线程（重启停服、启动服务、服务循环退出、模型清单加载、"
+            "托盘菜单回调）原先直接调用 root.after（Tk 非线程安全，异常/阻塞即导致服务停在已停止状态），"
+            "现改为线程安全 _call_in_ui 队列投递，由主线程 _pump 统一执行；_reload_and_start 主线程重载 "
+            "settings.json 并复位 running 后重建 httpd/watchdog；_start_worker 补兜底异常并把启动失败写入日志。"
+        ),
+    },
     {
         "version": "1.7.1",
         "date": "2026-12-19",

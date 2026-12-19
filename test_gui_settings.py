@@ -50,8 +50,11 @@ def main() -> int:
                "探测间隔", "拉起冷却", "仅保存", "保存并重启服务",
                # v1.7.0/1.7.1 新增控件
                "上游来源（模型通道）", "宿主端口", "控制面端口", "宿主数据目录",
-               "宿主程序路径"):
+               "宿主程序路径",
+               # v1.7.2：上游来源文案去版本号，保留「独立登录态」说明
+               "自建 MWProxyHost（独立登录态）"):
         assert kw in joined, f"设置窗口缺少控件：{kw}\n实际：{joined}"
+    assert "MWProxyHost_v" not in joined, f"设置面板不应出现写死的宿主版本号：{joined}"
     print("[PASS] 设置窗口构建成功，关键控件齐全")
 
     # 保存逻辑：写入临时配置目录并校验
@@ -91,6 +94,57 @@ def main() -> int:
         n_before = len(list(tmpdir.glob("settings.json")))
         gui._save_settings(top, host_var, bad_exe, watch_var, iv, cv, restart=False)
         print("[PASS] 空路径被拒绝（未抛异常）")
+
+        # v1.7.2：重新选择宿主 exe → 保存并重启 链路（工作线程仅投递，主线程 _pump 执行）
+        import argparse
+        import time
+        import server as srv
+        saved_settings = srv.SETTINGS
+        try:
+            gui.args = argparse.Namespace(gui=True, host="127.0.0.1", port=8791,
+                                          logfile=None, require_auth=False,
+                                          no_cors=False, self_test=False)
+            gui.state_var = tk.StringVar(value="")
+            gui.addr_var = tk.StringVar(value="")
+            gui._append_log = lambda ev: None  # type: ignore[method-assign]  # 无日志面板
+            gui._ui_calls = server_gui.queue.Queue()
+            gui.running = False
+            gui.httpd = None
+            started = []
+            gui.on_start = lambda: started.append(True)  # type: ignore[method-assign]
+            new_host_exe = "D:/Custom/MWProxyHost_v0.3.6.exe"
+            mode_host = tk.StringVar(value="host")
+            gui._save_settings(top, host_var, exe_var, watch_var, iv, cv,
+                               mode_host, tk.StringVar(value="7821"),
+                               tk.StringVar(value="3031"),
+                               tk.StringVar(value="~/.mobilework-host"),
+                               tk.StringVar(value=new_host_exe), restart=True)
+            data = json.loads(p.read_text(encoding="utf-8"))
+            assert data["upstream_mode"] == "host", data
+            assert data["host_exe"] == new_host_exe, data
+            gui._pump()
+            deadline = time.time() + 5
+            while not started and time.time() < deadline:
+                root.update()
+                time.sleep(0.05)
+            assert started, "保存并重启后未在主线程调用 on_start（工作线程回调未被执行）"
+            assert srv.SETTINGS.is_host_mode, srv.SETTINGS.upstream_mode
+            assert srv.SETTINGS.host_exe == new_host_exe, srv.SETTINGS.host_exe
+            print("[PASS] 保存并重启：重载 settings.json 并回到主线程启动服务")
+
+            # 未跑 __init__ 的实例（测试/旧调用方）也能安全调度
+            bare = server_gui.ServerGui.__new__(server_gui.ServerGui)
+            seen = []
+            bare._call_in_ui(lambda: seen.append(1))
+            bare.bus = server_gui.Bus()
+            bare.root = root
+            bare._pump = server_gui.ServerGui._pump.__get__(bare)
+            bare._schedule_pump = lambda: None  # 避免递归注册
+            bare._pump()
+            assert seen == [1], seen
+            print("[PASS] _call_in_ui/_pump：懒创建队列，主线程执行回调")
+        finally:
+            srv.SETTINGS = saved_settings
     finally:
         config.config_dir = orig_dir  # type: ignore[assignment]
         config.invalidate_config_cache()

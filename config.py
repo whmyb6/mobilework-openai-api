@@ -186,6 +186,46 @@ def _cfg_str(env_name: str, cfg_key: str, default: str = "") -> str:
     return default
 
 
+#: 自建宿主 dist 目录（默认宿主 exe 在此目录内按版本号择优）
+HOST_DIST_DIR = r"D:\MobileWork\mw-proxy-host\dist"
+
+
+def _host_exe_version_key(name: str) -> tuple:
+    """按版本号自然序比较宿主 exe 文件名：MWProxyHost_v0.3.10 > v0.3.6 > v0.3.2。"""
+    import re
+
+    m = re.search(r"_v?(\d+(?:\.\d+)*)", name, re.IGNORECASE)
+    nums = tuple(int(x) for x in m.group(1).split(".")) if m else ()
+    return nums
+
+
+def resolve_host_exe() -> str:
+    """解析自建宿主 exe 路径（v1.7.2：默认不再写死带版本号的 v0.3.2）。
+
+    优先级：环境变量 MW_HOST_EXE > settings.json 的 host_exe > 自动解析：
+    在 ``HOST_DIST_DIR`` 下挑选版本号最高的 ``MWProxyHost_v*.exe``；
+    目录不存在/无匹配时回落到 ``MWProxyHost.exe``（无版本号通用名）或 ``v0.3.2``。
+    """
+    env = _env_str("MW_HOST_EXE")
+    if env:
+        return env
+    val = _file_config().get("host_exe")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    try:
+        from pathlib import Path
+
+        dist = Path(HOST_DIST_DIR)
+        if dist.is_dir():
+            cands = [p for p in dist.glob("MWProxyHost_v*.exe") if p.is_file()]
+            if cands:
+                best = max(cands, key=lambda p: (_host_exe_version_key(p.name), p.name))
+                return str(best)
+    except OSError:
+        pass
+    return os.path.join(HOST_DIST_DIR, "MWProxyHost.exe")
+
+
 def _cfg_int(env_name: str, cfg_key: str, default: int, *,
              minimum: int | None = None) -> int:
     raw = _env_str(env_name)
@@ -296,13 +336,8 @@ class Settings:
             _cfg_str("MW_HOST_DATA_DIR", "host_data_dir", "~/.mobilework-host")
         )
     )
-    #: 自建宿主可执行文件 MWProxyHost_vX.Y.Z.exe（v1.7.1：host 模式下看护拉起它）
-    host_exe: str = field(
-        default_factory=lambda: _cfg_str(
-            "MW_HOST_EXE", "host_exe",
-            r"D:\MobileWork\mw-proxy-host\dist\MWProxyHost_v0.3.2.exe",
-        )
-    )
+    #: 自建宿主可执行文件（v1.7.2：默认自动解析 dist 下最新 MWProxyHost_v*.exe，不写死版本号）
+    host_exe: str = field(default_factory=resolve_host_exe)
     #: 上游调用失败的最大重试次数（仅对连接类瞬时错误重试）
     upstream_retries: int = field(
         default_factory=lambda: _cfg_int(

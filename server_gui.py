@@ -154,6 +154,11 @@ class ServerGui:
         self.httpd = None
         self.server_thread: threading.Thread | None = None
         self.running = False
+        # v1.7.2：线程安全 UI 调度队列。Tk 的 root.after 只能在创建 Tk 的主线程
+        # 调用；工作线程（启停服务/加载模型/看护）直接调 root.after 在部分环境会
+        # 抛 "main thread is not in main loop" 或永久阻塞，导致「保存并重启服务」
+        # 停服后再也起不来。工作线程只投递回调，由主线程 _pump 统一执行。
+        self._ui_calls: "queue.Queue[Any]" = queue.Queue()
         self._log_count = 0
         self._request_count = 0
         self._error_count = 0
@@ -395,7 +400,8 @@ class ServerGui:
         watch_var = tk.BooleanVar(value=cur.watch_mobilework)
         interval_var = tk.StringVar(value=f"{cur.watch_interval:g}")
         cooldown_var = tk.StringVar(value=f"{cur.watch_cooldown:g}")
-        # v1.7.0 上游来源：native=原生 MobileWork 客户端 / host=自建 MWProxyHost_v0.3.2
+        # v1.7.0 上游来源：native=原生 MobileWork 客户端 / host=自建 MWProxyHost（独立登录态）
+        # v1.7.2：文案不写死宿主版本号（宿主会迭代 v0.3.x，文字带 _v0.3.2 会误导）
         mode_var = tk.StringVar(value="host" if cur.is_host_mode else "native")
         host_port_var = tk.StringVar(value=str(cur.host_port))
         host_admin_var = tk.StringVar(value=str(cur.host_admin_port))
@@ -424,7 +430,7 @@ class ServerGui:
                        activebackground="#1e1e24", activeforeground="#ffffff",
                        font=("Microsoft YaHei UI", 10), anchor="w",
                        highlightthickness=0).pack(side="left")
-        tk.Radiobutton(mode_row, text="自建 MWProxyHost_v0.3.2（独立登录态）",
+        tk.Radiobutton(mode_row, text="自建 MWProxyHost（独立登录态）",
                        variable=mode_var, value="host",
                        bg="#1e1e24", fg="#e6e6e6", selectcolor="#252530",
                        activebackground="#1e1e24", activeforeground="#ffffff",
@@ -762,7 +768,7 @@ class ServerGui:
         if host != "127.0.0.1":
             self.bus.push("info", f"监听地址已设为 {host}（重启服务后局域网可访问）。")
         if mode == "host":
-            self.bus.push("info", f"上游来源：自建 MWProxyHost_v0.3.2 → 端口 {host_port}"
+            self.bus.push("info", f"上游来源：自建 MWProxyHost（独立登录态）→ 端口 {host_port}"
                                   f"（控制面 {host_admin}，数据目录 {host_dir}）；"
                                   f"看护将自动拉起/重启宿主（{host_exe}）。")
             if not os.path.exists(host_exe):
@@ -785,7 +791,12 @@ class ServerGui:
             self._restart_service()
 
     def _restart_service(self) -> None:
-        """停止（若在运行）后重新启动服务，使新配置生效。"""
+        """停止（若在运行）后重新启动服务，使新配置生效。
+
+        v1.7.2：重启前重新从 settings.json 读取配置（build_settings 重载
+        srv.SETTINGS 并 apply_upstream_config），否则新保存的 upstream_mode /
+        host_exe 不生效；工作线程用 _call_in_ui 回主线程启动，不用 root.after。
+        """
         def _worker() -> None:
             try:
                 if self.httpd and self.running:
@@ -793,12 +804,27 @@ class ServerGui:
                     self.httpd.shutdown()
                     self.httpd.server_close()
                 self.running = False
+                self.httpd = None
             except Exception as exc:  # noqa: BLE001
                 self.bus.push("error", f"重启停服异常：{exc}")
             # 稍等端口释放后按新配置重建
             time.sleep(0.5)
-            self.root.after(0, self.on_start)
+            self._call_in_ui(self._reload_and_start)
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _reload_and_start(self) -> None:
+        """主线程：重载配置并重新启动服务（保存并重启 / 托盘重启共用）。"""
+        try:
+            import config as cfg
+            cfg.invalidate_config_cache()
+            srv.SETTINGS = srv.build_settings(self.args)
+            self.bus.push("info", "已按 settings.json 重新加载配置（上游来源："
+                                  f"{'自建 MWProxyHost（独立登录态）' if srv.SETTINGS.is_host_mode else '原生 MobileWork'}）。")
+        except Exception as exc:  # noqa: BLE001
+            self.bus.push("error", f"重新加载配置失败：{type(exc).__name__}: {exc}")
+        # 强制状态复位，避免 running 标志残留导致 on_start 直接返回
+        self.running = False
+        self.on_start()
 
     # ------------------------------------------------------------------
     # 模型清单面板
@@ -1356,7 +1382,31 @@ class ServerGui:
     def _schedule_pump(self) -> None:
         self.root.after(120, self._pump)
 
+    def _call_in_ui(self, fn, *args, **kwargs) -> None:
+        """线程安全 UI 调度（v1.7.2）：工作线程调用，主线程 _pump 执行。
+
+        禁止在工作线程直接调用 root.after（Tk 非线程安全，可能抛异常或死锁）。
+        兼容测试里用 __new__ 构造、未跑 __init__ 的实例：队列缺失时懒创建。
+        """
+        q = getattr(self, "_ui_calls", None)
+        if q is None:
+            q = queue.Queue()
+            self._ui_calls = q
+        q.put((fn, args, kwargs))
+
     def _pump(self) -> None:
+        # 先执行工作线程投递的 UI 回调（服务启停/模型渲染/状态更新）
+        q = getattr(self, "_ui_calls", None)
+        if q is not None:
+            while True:
+                try:
+                    fn, args, kwargs = q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn(*args, **kwargs)
+                except Exception as exc:  # noqa: BLE001
+                    self.bus.push("error", f"界面回调异常：{type(exc).__name__}: {exc}")
         for ev in self.bus.drain():
             self._append_log(ev)
         self._schedule_pump()
@@ -1432,13 +1482,18 @@ class ServerGui:
             self.httpd = srv.create_server(self.args)
         except (OSError, ValueError) as exc:
             self.bus.push("error", f"启动失败（端口可能被占用）：{exc}")
-            self.root.after(0, lambda: self.state_var.set("服务：启动失败"))
+            self._call_in_ui(lambda: self.state_var.set("服务：启动失败"))
+            return
+        except Exception as exc:  # noqa: BLE001
+            # v1.7.2：工作线程任何异常都不能静默死掉（否则界面停在「未启动」无提示）
+            self.bus.push("error", f"启动异常：{type(exc).__name__}: {exc}")
+            self._call_in_ui(lambda: self.state_var.set("服务：启动失败"))
             return
         srv.print_banner(srv.SETTINGS)
         srv.start_watchdog(srv.SETTINGS)
         host, port = srv.SETTINGS.host, srv.SETTINGS.port
-        self.root.after(0, lambda: self.state_var.set(f"服务：运行中 {host}:{port}"))
-        self.root.after(0, lambda: self.addr_var.set(
+        self._call_in_ui(lambda: self.state_var.set(f"服务：运行中 {host}:{port}"))
+        self._call_in_ui(lambda: self.addr_var.set(
             f"对话补全 http://{host}:{port}/v1/chat/completions    "
             f"模型清单 http://{host}:{port}/v1/models    "
             f"模型总览 http://{host}:{port}/v1/models/catalog    "
@@ -1446,7 +1501,8 @@ class ServerGui:
         self.running = True
         self.server_thread = threading.Thread(target=self._serve_loop, daemon=True)
         self.server_thread.start()
-        self.root.after(600, self.on_refresh_models)
+        # 模型清单加载由主线程 _pump 执行，避免工作线程调 root.after
+        self._call_in_ui(self.on_refresh_models)
 
     def _serve_loop(self) -> None:
         try:
@@ -1456,7 +1512,7 @@ class ServerGui:
         finally:
             self.running = False
             self.bus.push("info", "服务循环已退出。")
-            self.root.after(0, lambda: self.state_var.set("服务：已停止"))
+            self._call_in_ui(lambda: self.state_var.set("服务：已停止"))
 
     def on_stop(self) -> None:
         if not self.httpd or not self.running:
@@ -1523,7 +1579,7 @@ class ServerGui:
             self.bus.push("error", f"加载模型清单失败：{exc}")
             return
 
-        self.root.after(0, lambda: self._render_models(providers, listing))
+        self._call_in_ui(lambda: self._render_models(providers, listing))
 
     def _render_models(self, providers, listing) -> None:
         self.prov_tree.delete(*self.prov_tree.get_children())
@@ -1673,24 +1729,15 @@ class ServerGui:
             self.tray_enabled = False
             return
 
+        # v1.7.2：托盘回调运行在 pystray 线程，所有触碰 Tk 的操作都投递到主线程执行
         def _show_window(_icon=None, _item=None) -> None:
-            self.show_window()
+            self._call_in_ui(self.show_window)
 
         def _toggle_autostart(icon, item) -> None:
-            self.toggle_autostart()
-            _refresh_autostart_item()
+            self._call_in_ui(self.toggle_autostart)
 
         def _exit_app(_icon=None, _item=None) -> None:
-            self.quit_app()
-
-        def _refresh_autostart_item() -> None:
-            try:
-                checked = self._is_autostart_enabled()
-                self.tray_menu.insert(2, MenuItem("开机自启（当前：{}）".format(
-                    "开" if checked else "关"),
-                    _toggle_autostart, checked=checked))
-            except Exception:  # noqa: BLE001
-                pass
+            self._call_in_ui(self.quit_app)
 
         menu = pystray.Menu(
             MenuItem("显示主界面", _show_window, default=True),

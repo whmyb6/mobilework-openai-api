@@ -67,6 +67,15 @@ def test_defaults() -> None:
         assert s.host_admin_port == 3031
         assert s.host_data_dir == "~/.mobilework-host"
         assert "MWProxyHost" in s.host_exe, s.host_exe
+        # v1.7.2：默认值不再写死版本号，自动解析 dist 下版本号最高的 MWProxyHost_v*.exe
+        import os as _os
+        dist_dir = r"D:\MobileWork\mw-proxy-host\dist"
+        if _os.path.isdir(dist_dir):
+            cands = [p for p in _os.listdir(dist_dir)
+                     if p.lower().startswith("mwproxyhost_v") and p.lower().endswith(".exe")]
+            if cands:
+                assert _os.path.basename(s.host_exe) == max(
+                    cands, key=config._host_exe_version_key), (s.host_exe, cands)
         _ok("默认值：native / 7821 / 3031 / ~/.mobilework-host / host_exe")
     finally:
         _restore(orig)

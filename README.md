@@ -169,11 +169,11 @@ curl http://127.0.0.1:8788/v1/chat/completions \
 | `MW_REQUIRE_AUTH` | `false` | 是否强制校验令牌 |
 | `MOBILEWORK_TIMEOUT` | `300` | 上游请求超时（秒） |
 | `MOBILEWORK_PROXY_PORT` | 自动发现 | 显式指定上游端口 |
-| `MW_UPSTREAM_MODE` | `native` | 上游来源：`native`=原生 MobileWork 客户端（7820 自动发现）；`host`=自建 MWProxyHost_v0.3.2（独立登录态） |
+| `MW_UPSTREAM_MODE` | `native` | 上游来源：`native`=原生 MobileWork 客户端（7820 自动发现）；`host`=自建 MWProxyHost（独立登录态） |
 | `MW_HOST_PORT` | `7821` | 自建宿主模型代理端口（host 模式生效） |
 | `MW_HOST_ADMIN_PORT` | `3031` | 自建宿主控制面端口（`/status` 探活，host 模式生效） |
 | `MW_HOST_DATA_DIR` | `~/.mobilework-host` | 自建宿主数据目录（端口文件 / providers.jsonc 所在） |
-| `MW_HOST_EXE` | `D:\MobileWork\mw-proxy-host\dist\MWProxyHost_v0.3.2.exe` | 自建宿主可执行文件（host 模式看护拉起/重启用） |
+| `MW_HOST_EXE` | 自动解析 `dist\MWProxyHost_v*.exe`（版本号最高者） | 自建宿主可执行文件（host 模式看护拉起/重启用） |
 | `MOBILEWORK_HOME` | `%USERPROFILE%\.mobilework` | MobileWork 数据目录 |
 | `MW_MAX_BODY_BYTES` | `8388608` | 请求体上限（字节） |
 | `MW_MAX_TOKENS_CEILING` | `262144` | `max_tokens` 上限 |
@@ -189,7 +189,7 @@ curl http://127.0.0.1:8788/v1/chat/completions \
 | 模式 | 说明 | 端口文件 / providers.jsonc | 看护 |
 | --- | --- | --- | --- |
 | 原生 MobileWork（默认） | 走本机 MobileWork 客户端内置模型代理 | `~/.mobilework/model-proxy-port`（回退 7820..7823） | 按「看护」设置自动拉起 MobileWork.exe |
-| 自建 MWProxyHost_v0.3.2 | 走独立登录态的 MWProxyHost 宿主（不依赖原生客户端） | `<host_data_dir>/model-proxy-port`（默认 `~/.mobilework-host`，端口 7821） | 按「看护」设置自动拉起 MWProxyHost（透传 `--autostart --admin-port <adm> --data-dir <dir>`） |
+| 自建 MWProxyHost（独立登录态） | 走独立登录态的 MWProxyHost 宿主（不依赖原生客户端） | `<host_data_dir>/model-proxy-port`（默认 `~/.mobilework-host`，端口 7821） | 按「看护」设置自动拉起 MWProxyHost（透传 `--autostart --admin-port <adm> --data-dir <dir>`） |
 
 宿主参数可在设置面板填写：宿主端口（默认 7821）、控制面端口（默认 3031，`/status` 探活）、宿主数据目录（默认 `~/.mobilework-host`）、宿主程序路径（`host_exe`）；
 面板实时显示端口文件是否存在、providers.jsonc 是否齐全、宿主是否就绪及登录态。
@@ -202,7 +202,7 @@ curl http://127.0.0.1:8788/v1/chat/completions \
 
 | 环节 | native（默认） | host（自建 MWProxyHost） |
 | --- | --- | --- |
-| 目标进程 / exe | `MobileWork.exe`（`mobilework_exe`） | `MWProxyHost_v0.3.2.exe`（`host_exe`） |
+| 目标进程 / exe | `MobileWork.exe`（`mobilework_exe`） | `MWProxyHost*.exe`（`host_exe`，默认自动取 dist 下最新版本） |
 | 候选端口 | `7820..7823` + 端口文件 | `host_port`（默认 7821）+ 宿主动态端口 |
 | 拉起方式 | `explorer.exe <exe>`（与双击一致） | `ShellExecuteW` 原样透传 `--autostart --admin-port <adm> --data-dir <dir>` |
 | 深度判活 | 直连 `probe_chat`（发真实 chat） | 宿主控制面 `POST /probe` |
